@@ -171,6 +171,7 @@ struct ContentView: View {
     @State private var lanBaselineRefs: [ContiLanClient.RecordRef] = []
     @State private var lanClient = ContiLanClient()
     @State private var lanTokenKnown = false
+    @State private var needsPairingCode = false
     @State private var lanNoticeText = ""
     @State private var lanNoticePresented = false
     @State private var dropboxLinked = false
@@ -373,10 +374,13 @@ struct ContentView: View {
     private var loginFootnoteText: String {
         let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty { return message }
+        if needsPairingCode {
+            return "Inserisci il codice di 6 cifre mostrato da Conti di casa sul Desktop."
+        }
         if !lanTokenKnown {
             return "Al primo collegamento inserisci email, password e il codice di 6 cifre mostrato da Conti di casa sul Desktop, acceso sulla stessa rete Wi-Fi."
         }
-        return "Inserisci email e password. Conti Light si collega al Desktop acceso sulla stessa rete Wi-Fi."
+        return "Se il Desktop mostra un codice di accoppiamento, inseriscilo. Altrimenti lascia il campo vuoto: il Mac già abbinato non lo richiede."
     }
 
     private var loginForm: some View {
@@ -435,12 +439,10 @@ struct ContentView: View {
                 }
                 .disabled(
                     isBusy || isAligningCloud || email.isEmpty || password.isEmpty
-                        || (provaCode.count != 6 && !lanTokenKnown)
+                        || (pairingCodeRequired && provaCode.count != 6)
                 )
-                if !lanTokenKnown {
-                    TextField("Codice di 6 cifre", text: $provaCode)
-                        .keyboardType(.numberPad)
-                }
+                TextField("Codice di 6 cifre", text: $provaCode)
+                    .keyboardType(.numberPad)
                 Button("Collegamenti") {
                     collegamentiNote = ""
                     showCollegamentiWarning = true
@@ -1110,6 +1112,21 @@ struct ContentView: View {
         return "\(row.accountPrimary) → \(row.accountSecondary)"
     }
 
+    private var pairingCodeRequired: Bool {
+        needsPairingCode || !lanTokenKnown
+    }
+
+    private func requestPairingCode(_ error: Error) -> Bool {
+        guard ContiLanClient.isPairingCodeRejection(error) else { return false }
+        provaLanActive = false
+        loggedInSessionDb = nil
+        needsPairingCode = true
+        message = "Inserisci il codice di 6 cifre mostrato da Conti di casa sul Desktop."
+        lanNoticeText = "Conti di casa chiede il codice di accoppiamento. Inserisci le 6 cifre mostrate sul Desktop."
+        lanNoticePresented = true
+        return true
+    }
+
     /// Precompila il campo email con l’ultimo accesso riuscito (non sovrascrive testo già inserito).
     private func applySavedLoginEmailIfNeeded() {
         guard email.isEmpty else { return }
@@ -1149,6 +1166,7 @@ struct ContentView: View {
                 }
                 await adoptMacLight(light, emailTrim: emailTrim, fresh: true)
             } catch {
+                if requestPairingCode(error) { return }
                 let detail = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
                 message = "Per la prima apertura il Desktop deve essere acceso. \(detail)"
                 await leaveDesktopWaitingFlagIfNeeded()
@@ -1171,12 +1189,14 @@ struct ContentView: View {
                 return
             } catch {
                 lastError = error
-                if isMacAppClosed(error) || isDesktopNotListening(error) || attempt == 2 {
+                if ContiLanClient.isPairingCodeRejection(error)
+                    || isMacAppClosed(error) || isDesktopNotListening(error) || attempt == 2 {
                     break
                 }
             }
         }
         guard let error = lastError else { return }
+        if requestPairingCode(error) { return }
         if isMacAppClosed(error) {
             if lightDropboxDirty {
                 await flushLanIfDirty()
@@ -1191,8 +1211,14 @@ struct ContentView: View {
             return
         }
         if isDesktopNotListening(error) {
-            message = "Desktop spento. L'elenco resta quello del cellulare."
-            lanNoticeText = "Desktop spento. Le registrazioni nuove restano sul cellulare e si inviano quando il Desktop è acceso."
+            let typed = !code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            if typed {
+                message = "Codice inserito, ma Conti di casa non è raggiungibile. L'elenco resta quello del cellulare."
+                lanNoticeText = "Il codice non è stato usato: Conti di casa non è raggiungibile sulla stessa rete Wi-Fi. L'elenco resta quello del cellulare."
+            } else {
+                message = "Desktop spento. L'elenco resta quello del cellulare."
+                lanNoticeText = "Desktop spento. Le registrazioni nuove restano sul cellulare e si inviano quando il Desktop è acceso."
+            }
         } else {
             message = "Scambio interrotto. L'elenco resta quello del cellulare."
             lanNoticeText = "Scambio interrotto. Il Desktop è acceso: le registrazioni restano sul cellulare e si rinviano da sole."
@@ -1266,6 +1292,7 @@ struct ContentView: View {
             lanNoticePresented = true
         }
         lanTokenKnown = await lanClient.hasSavedToken()
+        needsPairingCode = false
     }
 
     /// Apre l'ultimo elenco tenuto sul telefono se il Mac non risponde.

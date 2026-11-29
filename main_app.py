@@ -9914,13 +9914,36 @@ def get_or_create_key(key_path: Path) -> bytes:
 
 
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    """Scrive ``data`` su ``path`` senza cambiare l'identità del file già presente.
+
+    Un temporaneo nella cartella Dropbox, seguito da ``os.replace``, fa vedere a Dropbox
+    un file nuovo. Il cifrato non si unisce e nasce una copia in conflitto anche se
+    l'altra app è chiusa. Se il file esiste, i byte si sovrascrivono sul posto.
+    Il temporaneo si usa solo per creare un file che ancora non c'è, e sta fuori
+    dalla cartella sincronizzata.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     last_exc: Exception | None = None
     attempts = 3 if platform.system() == "Windows" else 1
     for attempt in range(attempts):
-        fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
-        tmp = Path(tmp_name)
+        tmp: Path | None = None
         try:
+            if path.is_file():
+                with path.open("r+b") as dest:
+                    dest.seek(0)
+                    dest.write(data)
+                    dest.truncate()
+                    dest.flush()
+                    try:
+                        os.fsync(dest.fileno())
+                    except OSError:
+                        if platform.system() != "Windows":
+                            raise
+                return
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=f".{path.name}.", suffix=".tmp", dir=str(tempfile.gettempdir())
+            )
+            tmp = Path(tmp_name)
             with os.fdopen(fd, "wb") as f:
                 f.write(data)
                 f.flush()
@@ -9930,13 +9953,15 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
                     if platform.system() != "Windows":
                         raise
             os.replace(tmp, path)
+            tmp = None
             return
         except Exception as exc:
             last_exc = exc
-            try:
-                tmp.unlink()
-            except OSError:
-                pass
+            if tmp is not None:
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
             if attempt + 1 < attempts:
                 time.sleep(0.12 * (attempt + 1))
                 continue

@@ -26,6 +26,8 @@ actor ContiLanClient {
     private var ready = false
     private var keyText = ""
     private let tokenKey = "ContiLight.lanToken"
+    private let windowsTokenKey = "ContiLight.lanToken.windows"
+    private let hostTokensKey = "ContiLight.lanTokensByHost"
     private let keyDefaults = "ContiLight.lanKey"
     private let keychainAccount = "ContiLight.lanFernet"
 
@@ -34,8 +36,25 @@ actor ContiLanClient {
         set { UserDefaults.standard.set(newValue, forKey: tokenKey) }
     }
 
+    /// Accoppiamento di un altro Desktop. Non sostituisce il token del Mac.
+    var windowsToken: String {
+        get { UserDefaults.standard.string(forKey: windowsTokenKey) ?? "" }
+        set {
+            if newValue.isEmpty {
+                UserDefaults.standard.removeObject(forKey: windowsTokenKey)
+            } else {
+                UserDefaults.standard.set(newValue, forKey: windowsTokenKey)
+            }
+        }
+    }
+
     func hasSavedToken() -> Bool {
-        !savedToken.isEmpty
+        !savedToken.isEmpty || !windowsToken.isEmpty
+    }
+
+    static func isPairingCodeRejection(_ error: Error) -> Bool {
+        let text = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+        return text.localizedCaseInsensitiveContains("codice di accoppiamento")
     }
 
     func encryptionKey() -> String {
@@ -48,6 +67,8 @@ actor ContiLanClient {
     func forgetPairing() async {
         await acquireExchange()
         savedToken = ""
+        windowsToken = ""
+        UserDefaults.standard.removeObject(forKey: hostTokensKey)
         keyText = ""
         deleteStoredKey()
         connection?.cancel()
@@ -429,21 +450,106 @@ actor ContiLanClient {
             throw error
         }
         ready = true
-        let paired = try await roundTrip(pairMessage(code: code), seal: false)
-        guard (paired["op"] as? String) == "pair_ok" else {
-            throw ContiLanError.message(Self.errorText(paired) ?? "Accoppiamento rifiutato.")
+        let host = Self.remoteHost(conn)
+        let tokens = tokensToTry(code: code, host: host)
+        let typedCode = !code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        var lastError: Error = ContiLanError.message("Accoppiamento rifiutato.")
+        for (index, token) in tokens.enumerated() {
+            do {
+                let paired = try await roundTrip(pairMessage(code: code, token: token), seal: false)
+                guard (paired["op"] as? String) == "pair_ok" else {
+                    throw ContiLanError.message(Self.errorText(paired) ?? "Accoppiamento rifiutato.")
+                }
+                if let receivedToken = paired["token"] as? String, !receivedToken.isEmpty {
+                    keepToken(receivedToken, sent: token, host: host)
+                }
+                if let received = paired["fernet_key"] as? String, FernetDecryptor(keyFileContents: received) != nil {
+                    keyText = received
+                    storeKey(received)
+                }
+                guard !keyText.isEmpty else {
+                    throw ContiLanError.message("Il Desktop non ha consegnato la chiave.")
+                }
+                return true
+            } catch {
+                lastError = error
+                guard !typedCode, Self.isPairingCodeRejection(error), index + 1 < tokens.count else { throw error }
+                connection?.cancel()
+                connection = nil
+                ready = false
+                let again = NWConnection(to: endpoint, using: .tcp)
+                connection = again
+                do {
+                    try await waitUntilReady(again)
+                } catch {
+                    ready = false
+                    connection = nil
+                    throw error
+                }
+                ready = true
+            }
         }
-        if let token = paired["token"] as? String, !token.isEmpty {
-            savedToken = token
+        throw lastError
+    }
+
+    /// Il token del Mac resta il primo. Un altro Desktop si prova solo se il Mac viene rifiutato.
+    private func tokensToTry(code: String, host: String) -> [String] {
+        if !code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return [savedToken]
         }
-        if let received = paired["fernet_key"] as? String, FernetDecryptor(keyFileContents: received) != nil {
-            keyText = received
-            storeKey(received)
+        var list: [String] = []
+        let known = hostToken(host)
+        if !known.isEmpty { list.append(known) }
+        if !savedToken.isEmpty && !list.contains(savedToken) { list.append(savedToken) }
+        if !windowsToken.isEmpty && !list.contains(windowsToken) { list.append(windowsToken) }
+        if list.isEmpty { list.append("") }
+        return list
+    }
+
+    private func keepToken(_ received: String, sent: String, host: String) {
+        if !host.isEmpty {
+            var map = hostTokens()
+            map[host] = received
+            if let data = try? JSONSerialization.data(withJSONObject: map) {
+                UserDefaults.standard.set(data, forKey: hostTokensKey)
+            }
         }
-        guard !keyText.isEmpty else {
-            throw ContiLanError.message("Il Desktop non ha consegnato la chiave.")
+        if sent.isEmpty || sent == received {
+            if savedToken.isEmpty || sent == savedToken {
+                savedToken = received
+            } else {
+                windowsToken = received
+            }
+            return
         }
-        return true
+        windowsToken = received
+    }
+
+    private func hostTokens() -> [String: String] {
+        guard let data = UserDefaults.standard.data(forKey: hostTokensKey),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: String] else {
+            return [:]
+        }
+        return obj
+    }
+
+    private func hostToken(_ host: String) -> String {
+        guard !host.isEmpty else { return "" }
+        return hostTokens()[host] ?? ""
+    }
+
+    private static func remoteHost(_ conn: NWConnection) -> String {
+        guard case let .hostPort(host, _) = conn.currentPath?.remoteEndpoint else { return "" }
+        switch host {
+        case .ipv4(let address):
+            return "\(address)"
+        case .ipv6(let address):
+            return "\(address)"
+        case .name(let name, _):
+            return name
+        @unknown default:
+            return ""
+        }
     }
 
     private func storeKey(_ key: String) {
@@ -489,8 +595,8 @@ actor ContiLanClient {
         SecItemDelete(query as CFDictionary)
     }
 
-    private func pairMessage(code: String) -> [String: Any] {
-        var msg: [String: Any] = ["op": "pair", "token": savedToken]
+    private func pairMessage(code: String, token: String) -> [String: Any] {
+        var msg: [String: Any] = ["op": "pair", "token": token]
         let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty {
             msg["code"] = trimmed
