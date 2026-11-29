@@ -487,7 +487,7 @@ struct ContiLightNuovoMovimentoSchedaView: View {
     var savesOverLan: Bool = false
     let email: String
     let password: String
-    let onPersisted: ([String: Any], [ContiRecordRow], String) -> Void
+    let onPersisted: ([String: Any], [ContiRecordRow], String) async -> String
     /// Se valorizzata, stessa form in modalità modifica (solo righe inserite da Conti light).
     var editingLegacyKey: String? = nil
 
@@ -500,6 +500,7 @@ struct ContiLightNuovoMovimentoSchedaView: View {
     @State private var chequeText = ""
     @State private var noteText = ""
     @State private var isSaving = false
+    @State private var showSavingNotice = false
     @State private var showSaveConfirmDialog = false
     @State private var commitPreviewLine = ""
     @State private var girataAccountRuleLock = false
@@ -827,42 +828,10 @@ struct ContiLightNuovoMovimentoSchedaView: View {
                 }
             }
         }
-        .overlay {
-            if isSaving {
-                ZStack {
-                    Color.black.opacity(0.55).ignoresSafeArea()
-                    VStack(spacing: 16) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .font(.system(size: 36))
-                            .foregroundStyle(.orange)
-                        Text("NON CHIUDERE L’APP")
-                            .font(.title3.weight(.bold))
-                            .multilineTextAlignment(.center)
-                        Text(savesOverLan
-                             ? "Invio al Desktop.\nAttendi la conferma a video.\nNon chiudere Conti Light e non bloccare lo schermo."
-                             : "Salvataggio in corso sul file light (Dropbox).\nAttendi la conferma a video.\nNon chiudere Conti Light e non bloccare lo schermo.")
-                            .font(.subheadline)
-                            .multilineTextAlignment(.center)
-                        ProgressView()
-                            .scaleEffect(1.15)
-                            .padding(.top, 4)
-                    }
-                    .padding(28)
-                    .frame(maxWidth: 340)
-                    .background(
-                        RoundedRectangle(cornerRadius: 16)
-                            .fill(Color(uiColor: .systemBackground))
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 16)
-                            .stroke(Color.orange, lineWidth: 3)
-                    )
-                    .shadow(color: .black.opacity(0.35), radius: 18, y: 8)
-                }
-                .allowsHitTesting(true)
-                .accessibilityElement(children: .combine)
-                .accessibilityLabel("Avviso: non chiudere l’app. Salvataggio in corso.")
-            }
+        .alert("Salvataggio", isPresented: $showSavingNotice) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(savingNoticeMessage)
         }
         .interactiveDismissDisabled(isSaving || (virtualeDischargeActive && !isEditMode))
         .navigationBarBackButtonHidden(isSaving || (virtualeDischargeActive && !isEditMode))
@@ -930,10 +899,9 @@ struct ContiLightNuovoMovimentoSchedaView: View {
             lastGirataAccountTouched = "acc2"
             enforceGirataVirtualeRules()
         }
-        .confirmationDialog(
+        .alert(
             isEditMode ? "Confermare le modifiche?" : "Confermare l’inserimento?",
-            isPresented: $showSaveConfirmDialog,
-            titleVisibility: .visible
+            isPresented: $showSaveConfirmDialog
         ) {
             Button("Annulla", role: .cancel) {}
             Button(isEditMode ? "Salva" : "Inserisci") {
@@ -1038,7 +1006,9 @@ struct ContiLightNuovoMovimentoSchedaView: View {
         if girataSelected, !a2.isEmpty, a2 != "—" { lines[0] += ", \(a2)" }
         lines.append("Importo (JSON): \(amt) EUR")
         if savesOverLan {
-            lines.append("La registrazione viene inviata al Desktop e resta sul cellulare finché il Desktop non conferma.")
+            lines.append(
+                "Se il Desktop non è collegato, la registrazione resta sul cellulare e viene inviata quando il collegamento è attivo."
+            )
         } else {
             lines.append(
                 "La registrazione resta in questa sessione. Il file light su Dropbox si aggiorna una sola volta quando esci dall’app. Il completo si aggiorna sul desktop."
@@ -1067,7 +1037,7 @@ struct ContiLightNuovoMovimentoSchedaView: View {
         pendingLightRecordId = rid
         let optEdit = editingLegacyKey
         let isNewForm = (optEdit == nil)
-        isSaving = true
+        beginSaving()
         DispatchQueue.global(qos: .userInitiated).async {
             let access = folder.startAccessingSecurityScopedResource()
             defer {
@@ -1102,19 +1072,24 @@ struct ContiLightNuovoMovimentoSchedaView: View {
                 }
             }()
             DispatchQueue.main.async {
-                isSaving = false
                 switch result {
                 case .success(let pair):
-                    finishSavedSession(pair.sessionLight, note: pair.note, isNewForm: isNewForm)
-                case .failure(let err):
-                    if let ce = err as? ContiLightImmissioneError, case .message(let s) = ce {
-                        errorAlertMessage = s
-                    } else if let le = err as? LocalizedError, let d = le.errorDescription {
-                        errorAlertMessage = d
-                    } else {
-                        errorAlertMessage = err.localizedDescription
+                    Task { @MainActor in
+                        let shown = await finishSavedSession(pair.sessionLight, note: pair.note, isNewForm: isNewForm)
+                        await endSavingThenShowSuccess(shown)
                     }
-                    showErrorAlert = true
+                case .failure(let err):
+                    let text: String
+                    if let ce = err as? ContiLightImmissioneError, case .message(let s) = ce {
+                        text = s
+                    } else if let le = err as? LocalizedError, let d = le.errorDescription {
+                        text = d
+                    } else {
+                        text = err.localizedDescription
+                    }
+                    Task { @MainActor in
+                        await endSavingThenShowError(text)
+                    }
                 }
             }
         }
@@ -1126,8 +1101,8 @@ struct ContiLightNuovoMovimentoSchedaView: View {
         pendingLightRecordId = rid
         let optEdit = editingLegacyKey
         let isNewForm = (optEdit == nil)
-        isSaving = true
-        let result: Result<(sessionLight: [String: Any], note: String), Error> = {
+        beginSaving()
+        let built: Result<(sessionLight: [String: Any], note: String), Error> = {
             do {
                 let tpl = try buildRecordTemplate(db: db, lightRecordId: rid)
                 var working = try ContiDatabase.deepCopyDb(db)
@@ -1141,19 +1116,23 @@ struct ContiLightNuovoMovimentoSchedaView: View {
                     _ = try ContiDatabase.appendLightSessionRecord(db: &working, recordTemplate: tpl)
                 }
                 ContiDatabase.recomputeLightSaldiFromFullDb(&working)
-                let note = "Registrazione inviata al Desktop. Resta sul cellulare finché il Desktop non conferma il salvataggio."
+                let note = "Registrazione da inviare al Desktop."
                 return .success((working, note))
             } catch {
                 return .failure(error)
             }
         }()
-        isSaving = false
-        switch result {
+        switch built {
         case .success(let pair):
-            finishSavedSession(pair.sessionLight, note: pair.note, isNewForm: isNewForm)
+            Task { @MainActor in
+                let shown = await finishSavedSession(pair.sessionLight, note: pair.note, isNewForm: isNewForm)
+                await endSavingThenShowSuccess(shown)
+            }
         case .failure(let err):
-            errorAlertMessage = (err as? LocalizedError)?.errorDescription ?? err.localizedDescription
-            showErrorAlert = true
+            let text = (err as? LocalizedError)?.errorDescription ?? err.localizedDescription
+            Task { @MainActor in
+                await endSavingThenShowError(text)
+            }
         }
     }
 
@@ -1164,27 +1143,30 @@ struct ContiLightNuovoMovimentoSchedaView: View {
             return
         }
         if savesOverLan {
-            isSaving = true
+            beginSaving()
             let result: Result<(sessionLight: [String: Any], note: String), Error> = {
                 do {
                     var working = try ContiDatabase.deepCopyDb(db)
                     try ContiDatabase.setSessionRecordCancelled(db: &working, legacyKey: lk, isCancelled: true)
                     ContiDatabase.recomputeLightSaldiFromFullDb(&working)
-                    let note = "Annullamento inviato al Desktop. Resta sul cellulare finché il Desktop non conferma."
+                    let note = "Annullamento da inviare al Desktop."
                     return .success((working, note))
                 } catch {
                     return .failure(error)
                 }
             }()
-            isSaving = false
             switch result {
             case .success(let pair):
-                let rows = ContiDatabase.displayRecords(from: pair.sessionLight)
-                onPersisted(pair.sessionLight, rows, pair.note)
-                dismiss()
+                Task { @MainActor in
+                    let rows = ContiDatabase.displayRecords(from: pair.sessionLight)
+                    let shown = await onPersisted(pair.sessionLight, rows, pair.note)
+                    await endSavingThenShowSuccess(shown)
+                }
             case .failure(let err):
-                errorAlertMessage = (err as? LocalizedError)?.errorDescription ?? err.localizedDescription
-                showErrorAlert = true
+                let text = (err as? LocalizedError)?.errorDescription ?? err.localizedDescription
+                Task { @MainActor in
+                    await endSavingThenShowError(text)
+                }
             }
             return
         }
@@ -1193,7 +1175,7 @@ struct ContiLightNuovoMovimentoSchedaView: View {
             showErrorAlert = true
             return
         }
-        isSaving = true
+        beginSaving()
         DispatchQueue.global(qos: .userInitiated).async {
             let access = folder.startAccessingSecurityScopedResource()
             defer {
@@ -1217,25 +1199,31 @@ struct ContiLightNuovoMovimentoSchedaView: View {
                     return .failure(error)
                 }
             }()
-            DispatchQueue.main.async {
-                isSaving = false
-                switch result {
-                case .success(let pair):
-                    let rows = ContiDatabase.displayRecords(from: pair.sessionLight)
-                    onPersisted(pair.sessionLight, rows, pair.note)
-                    dismiss()
-                case .failure(let err):
-                    if let ce = err as? ContiLightImmissioneError, case .message(let s) = ce {
-                        errorAlertMessage = s
-                    } else if let le = err as? LocalizedError, let d = le.errorDescription {
-                        errorAlertMessage = d
-                    } else {
-                        errorAlertMessage = err.localizedDescription
+                DispatchQueue.main.async {
+                    switch result {
+                    case .success(let pair):
+                        Task { @MainActor in
+                            showSavingNotice = false
+                            isSaving = false
+                            let rows = ContiDatabase.displayRecords(from: pair.sessionLight)
+                            _ = await onPersisted(pair.sessionLight, rows, pair.note)
+                            dismiss()
+                        }
+                    case .failure(let err):
+                        let text: String
+                        if let ce = err as? ContiLightImmissioneError, case .message(let s) = ce {
+                            text = s
+                        } else if let le = err as? LocalizedError, let d = le.errorDescription {
+                            text = d
+                        } else {
+                            text = err.localizedDescription
+                        }
+                        Task { @MainActor in
+                            await endSavingThenShowError(text)
+                        }
                     }
-                    showErrorAlert = true
                 }
             }
-        }
     }
 
     private func buildRecordTemplate(db: [String: Any], lightRecordId: String) throws -> [String: Any] {
@@ -1253,12 +1241,46 @@ struct ContiLightNuovoMovimentoSchedaView: View {
         )
     }
 
-    private func finishSavedSession(_ session: [String: Any], note: String, isNewForm: Bool) {
-        let rows = ContiDatabase.displayRecords(from: session)
-        onPersisted(session, rows, note)
-        successAlertMessage = note
+    private var savingNoticeMessage: String {
+        savesOverLan
+            ? "Invio al Desktop in corso. Attendi la conferma, senza chiudere Conti Light e senza bloccare lo schermo."
+            : "Salvataggio in corso. Attendi la conferma, senza chiudere Conti Light e senza bloccare lo schermo."
+    }
+
+    private func beginSaving() {
+        isSaving = true
+        showSavingNotice = true
+    }
+
+    /// Chiude l’avviso di attesa prima di un altro avviso: due avvisi insieme non si vedono.
+    @MainActor
+    private func endSavingThenShowSuccess(_ message: String) async {
+        let pause = showSavingNotice
+        showSavingNotice = false
+        isSaving = false
+        if pause {
+            try? await Task.sleep(for: .milliseconds(450))
+        }
+        successAlertMessage = message
         showSuccessAlert = true
-        guard isNewForm else { return }
+    }
+
+    @MainActor
+    private func endSavingThenShowError(_ message: String) async {
+        let pause = showSavingNotice
+        showSavingNotice = false
+        isSaving = false
+        if pause {
+            try? await Task.sleep(for: .milliseconds(450))
+        }
+        errorAlertMessage = message
+        showErrorAlert = true
+    }
+
+    private func finishSavedSession(_ session: [String: Any], note: String, isNewForm: Bool) async -> String {
+        let rows = ContiDatabase.displayRecords(from: session)
+        let shown = await onPersisted(session, rows, note)
+        guard isNewForm else { return shown }
         let residual = ContiDatabase.virtualeOpenResidual(from: session)
         virtualeResidual = residual
         virtualeDischargeActive = residual != 0
@@ -1266,6 +1288,7 @@ struct ContiLightNuovoMovimentoSchedaView: View {
         if residual != 0 {
             applyDischargeMode(residual: residual)
         }
+        return shown
     }
 
     private func applyDischargeMode(residual: Decimal) {

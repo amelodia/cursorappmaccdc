@@ -260,6 +260,8 @@ class LightPhoneWaitingFlagTests(unittest.TestCase):
             path.write_text("1\n", encoding="utf-8")
             self.assertTrue(light_lan_sync.phone_waiting_flag_present(folder))
             light_lan_sync.clear_phone_waiting_flag(folder)
+            self.assertTrue(path.is_file())
+            self.assertEqual(path.read_text(encoding="utf-8").strip(), "0")
             self.assertFalse(light_lan_sync.phone_waiting_flag_present(folder))
 
 
@@ -351,11 +353,13 @@ class LightPendingNoticeTests(unittest.TestCase):
                     )
                     self.assertEqual(refused.get("error"), "app_chiusa")
                     self.assertEqual(light_lan_sync.read_light_pending_count(folder), 1)
+                    self.assertTrue(light_lan_sync.phone_waiting_flag_present(folder))
                     self.assertEqual(applied["n"], 0)
                     self.assertEqual(len(db["years"][0]["records"]), 1)
                     cleared = client.call({"op": "pending", "count": 0})
                     self.assertEqual(cleared.get("op"), "pending_ok")
                     self.assertEqual(light_lan_sync.read_light_pending_count(folder), 0)
+                    self.assertFalse(light_lan_sync.phone_waiting_flag_present(folder))
             finally:
                 server.stop()
 
@@ -375,6 +379,7 @@ class LightPendingNoticeTests(unittest.TestCase):
             key_path = folder / "conti_di_casa.key"
             key_path.write_bytes(Fernet.generate_key())
             light_lan_sync.write_light_pending(folder, 2)
+            self.assertTrue(light_lan_sync.phone_waiting_flag_present(folder))
             server = light_lan_sync.LightLanServer(
                 folder,
                 key_path,
@@ -401,6 +406,7 @@ class LightPendingNoticeTests(unittest.TestCase):
                     )
                     self.assertEqual(saved.get("op"), "push_ok")
                     self.assertEqual(light_lan_sync.read_light_pending_count(folder), 0)
+                    self.assertFalse(light_lan_sync.phone_waiting_flag_present(folder))
             finally:
                 server.stop()
 

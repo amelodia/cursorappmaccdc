@@ -536,7 +536,7 @@ class LightLanServer:
             records = msg.get("records")
             if not isinstance(records, list):
                 return {"op": "error", "error": "elenco registrazioni mancante"}, True
-            self.on_status("Scambio in corso: arrivano registrazioni dal telefono.")
+            self.on_status("Scambio in corso: arrivano registrazioni dal cellulare.")
             accepted, light = self.apply_records(records)
             revision = current_data_revision()
             if isinstance(light, dict):
@@ -571,15 +571,15 @@ class LightLanServer:
         code = str(msg.get("code") or "").strip()
         token = str(msg.get("token") or "")
         if token and token == self._token:
-            self.on_status("Collegamento riuscito: il telefono di prova è di nuovo collegato.")
+            self.on_status("Collegamento riuscito: il cellulare è di nuovo collegato.")
             return self._pair_ok(self._token), True
         if self._token and code != self.pairing_code:
-            self.on_status("Codice di accoppiamento necessario per un telefono non ancora collegato.")
+            self.on_status("Codice di accoppiamento necessario per un cellulare non ancora collegato.")
         if code != self.pairing_code:
             return {"op": "error", "error": "codice di accoppiamento errato"}, False
         new_token = secrets.token_urlsafe(32)
         self._store_token(new_token)
-        self.on_status("Collegamento riuscito: il telefono di prova è collegato.")
+        self.on_status("Collegamento riuscito: il cellulare è collegato.")
         return self._pair_ok(new_token), True
 
     def _pair_ok(self, token: str) -> dict:
@@ -632,6 +632,11 @@ def _nonneg_int(value: object) -> int:
         return 0
 
 
+def write_phone_waiting_flag(data_dir: Path, waiting: bool = True) -> None:
+    """Scrive 1 se il cellulare ha registrazioni da inviare, 0 altrimenti. Il file non si cancella."""
+    phone_waiting_flag_path(data_dir).write_text("1\n" if waiting else "0\n", encoding="utf-8")
+
+
 def write_light_pending(data_dir: Path, count: int) -> None:
     """Segna che sul telefono ci sono registrazioni non ancora salvate dal Mac. Senza il loro contenuto."""
     if count <= 0:
@@ -649,6 +654,10 @@ def write_light_pending(data_dir: Path, count: int) -> None:
         os.chmod(path, 0o600)
     except OSError:
         pass
+    try:
+        write_phone_waiting_flag(data_dir)
+    except OSError:
+        pass
 
 
 def clear_light_pending(data_dir: Path) -> None:
@@ -656,6 +665,7 @@ def clear_light_pending(data_dir: Path) -> None:
         (lan_state_dir(data_dir) / PENDING_FILE_NAME).unlink()
     except OSError:
         pass
+    clear_phone_waiting_flag(data_dir)
 
 
 def phone_waiting_flag_path(data_dir: Path) -> Path:
@@ -664,12 +674,17 @@ def phone_waiting_flag_path(data_dir: Path) -> Path:
 
 
 def phone_waiting_flag_present(data_dir: Path) -> bool:
-    return phone_waiting_flag_path(data_dir).is_file()
+    """Vero solo se il file c'è e contiene 1. Uno 0 significa che non c'è nulla da inviare."""
+    path = phone_waiting_flag_path(data_dir)
+    try:
+        return path.read_text(encoding="utf-8").strip() == "1"
+    except (OSError, UnicodeError):
+        return False
 
 
 def clear_phone_waiting_flag(data_dir: Path) -> None:
     try:
-        phone_waiting_flag_path(data_dir).unlink()
+        write_phone_waiting_flag(data_dir, False)
     except OSError:
         pass
 
@@ -686,6 +701,19 @@ def read_light_pending_count(data_dir: Path) -> int:
         return max(0, int(raw.get("count") or 0))
     except (TypeError, ValueError):
         return 0
+
+
+def _hide_notice_process_from_dock() -> None:
+    """Il processo che resta acceso a finestra chiusa non deve comparire nel Dock."""
+    if sys.platform != "darwin":
+        return
+    try:
+        from AppKit import NSApplication
+
+        # NSApplicationActivationPolicyProhibited
+        NSApplication.sharedApplication().setActivationPolicy_(2)
+    except Exception:
+        pass
 
 
 def _pid_alive(pid: int) -> bool:
@@ -737,38 +765,18 @@ def prepare_gui_listen(data_dir: Path) -> None:
 
 
 def leave_notice_listener(data_dir: Path) -> None:
-    """A programma chiuso resta solo il segnaposto, non il database."""
+    """Alla chiusura non resta nessun processo. Il file flag si legge alla prossima apertura."""
     data_dir = Path(data_dir)
     try:
         (lan_state_dir(data_dir) / GUI_LOCK_NAME).unlink()
     except OSError:
         pass
-    spawn_notice_listener(data_dir)
-
-
-def spawn_notice_listener(data_dir: Path) -> None:
-    data_dir = Path(data_dir)
-    pid_path = lan_state_dir(data_dir) / PID_FILE_NAME
-    try:
-        pid = int(pid_path.read_text(encoding="utf-8").strip())
-    except (OSError, ValueError):
-        pid = 0
-    if _pid_alive(pid):
-        return
-    script = Path(__file__).resolve().parent / "scripts" / "avviso_light_prova.py"
-    if not script.is_file():
-        return
-    subprocess.Popen(
-        [sys.executable, str(script), str(data_dir)],
-        start_new_session=True,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
+    stop_notice_listener(data_dir)
 
 
 def serve_notice_until_gui(data_dir: Path) -> None:
     """Ascolta solo per segnare che il telefono ha registrazioni in attesa. Non scrive il database."""
+    _hide_notice_process_from_dock()
     data_dir = Path(data_dir).expanduser().resolve()
     state = lan_state_dir(data_dir)
     if (state / GUI_LOCK_NAME).exists():

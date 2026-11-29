@@ -16953,6 +16953,10 @@ th {{ background:#efefef; text-align:left; }}
             pass
 
     refresh_balance_footer()
+    try:
+        setattr(root, "_cdc_refresh_balances", refresh_balance_footer)
+    except Exception:
+        pass
 
     root.bind_all("<FocusIn>", _saldi_footer_on_app_focus_in, add="+")
 
@@ -37338,6 +37342,12 @@ def _start_isolated_light_lan(root: tk.Tk) -> None:
                     refresh(preserve_scroll=True)
                 except Exception:
                     pass
+            refresh_balances = getattr(root, "_cdc_refresh_balances", None)
+            if callable(refresh_balances):
+                try:
+                    refresh_balances()
+                except Exception:
+                    pass
             built = light_enc_sidecar.build_light_database(db_holder[0])
             built["_lan_revision"] = light_lan_sync.current_data_revision()
             return n_new + n_up, built
@@ -37486,20 +37496,21 @@ def _start_isolated_light_lan(root: tk.Tk) -> None:
     server.start()
     atexit.register(server.stop)
 
-    def _warn_if_phone_waiting() -> None:
+    def _warn_if_phone_waiting(attempt: int = 0) -> None:
         data_dir = data_workspace.data_dir()
-        waiting = light_lan_sync.phone_waiting_flag_present(data_dir) or (
-            light_lan_sync.read_light_pending_count(data_dir) > 0
-        )
+        waiting = light_lan_sync.phone_waiting_flag_present(data_dir)
         if server.phone_seen():
-            light_lan_sync.clear_phone_waiting_flag(data_dir)
-            light_lan_sync.clear_light_pending(data_dir)
             return
-        if not waiting:
+        if waiting:
+            on_status("La app del cellulare ha dati da inviare. Per favore avviala.")
             return
-        light_lan_sync.clear_phone_waiting_flag(data_dir)
-        light_lan_sync.clear_light_pending(data_dir)
-        on_status("La app del cellulare ha dati da inviare. Per favore avviala.")
+        # Dropbox può far comparire il segnaposto qualche secondo dopo l'apertura.
+        if attempt >= 8:
+            return
+        try:
+            root.after(15000, lambda: _warn_if_phone_waiting(attempt + 1))
+        except tk.TclError:
+            pass
 
     try:
         root.after(12000, _warn_if_phone_waiting)
@@ -37591,7 +37602,6 @@ def main() -> None:
     import light_lan_sync
 
     light_lan_sync.prepare_gui_listen(data_dir)
-    atexit.register(light_lan_sync.leave_notice_listener, data_dir)
 
     def _workspace_lock_heartbeat_tick() -> None:
         try:

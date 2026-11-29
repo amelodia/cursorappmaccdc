@@ -1293,10 +1293,10 @@ nonisolated public enum ContiDatabase {
         )
     }
 
-    /// Appiattisce `years` → righe visibili; ordinamento: **data** (default) o **numero di registrazione** globale.
+    /// Appiattisce `years` → righe visibili; ordinamento: **numero di registrazione** (default) o **data**.
     public static func displayRecords(
         from db: [String: Any],
-        sort: ContiMovimentiListSort = .dateNewestFirst
+        sort: ContiMovimentiListSort = .registrationNewestFirst
     ) -> [ContiRecordRow] {
         guard let years = db["years"] as? [[String: Any]] else { return [] }
         var rows: [ContiRecordRow] = []
@@ -3112,6 +3112,47 @@ nonisolated public enum ContiDatabase {
         }
         guard let outData = tokenUtf8.data(using: .utf8) else { throw ContiDBError.cannotEncrypt }
         try writeDataPreservingCloudIdentity(outData, to: encURL)
+    }
+
+    /// Crea o sostituisce il segnaposto con la stessa scrittura del file ``*_light.enc``.
+    /// Quella è la scrittura che Dropbox pubblica. ``UIDocument`` e ``.forReplacing`` hanno lasciato
+    /// il file fermo alla versione precedente.
+    public nonisolated static func createMarkerFile(_ data: Data, at url: URL) throws {
+        if pathLooksUnderDropbox(url) {
+            hydrateMarkerFileIfNeeded(url)
+        }
+        if !FileManager.default.fileExists(atPath: url.path) {
+            try data.write(to: url, options: [])
+            return
+        }
+        try writeDataPreservingCloudIdentity(data, to: url)
+    }
+
+    /// Il file cloud esiste ma non è ancora sul telefono. Si scarica prima di scrivere, non dopo:
+    /// una lettura successiva riscaricherebbe lo 0 e cancellerebbe l'1 appena scritto.
+    private nonisolated static func hydrateMarkerFileIfNeeded(_ url: URL) {
+        dropResourceValueCache(url)
+        if markerBytesAvailable(url) { return }
+        try? FileManager.default.startDownloadingUbiquitousItem(at: url)
+        let deadline = Date().addingTimeInterval(4)
+        while Date() < deadline {
+            if markerBytesAvailable(url) { return }
+            Thread.sleep(forTimeInterval: 0.2)
+        }
+    }
+
+    private nonisolated static func markerBytesAvailable(_ url: URL) -> Bool {
+        dropResourceValueCache(url)
+        guard FileManager.default.fileExists(atPath: url.path) else { return false }
+        let values = try? url.resourceValues(forKeys: [
+            .ubiquitousItemDownloadingStatusKey,
+            .ubiquitousItemIsDownloadingKey,
+            .fileSizeKey,
+        ])
+        if values?.ubiquitousItemIsDownloading == true { return false }
+        if values?.ubiquitousItemDownloadingStatus == .notDownloaded { return false }
+        guard FileManager.default.isReadableFile(atPath: url.path) else { return false }
+        return (values?.fileSize ?? 0) > 0
     }
 
     /// Fuori da Dropbox: scrittura atomica classica. Su Dropbox/File Provider: overwrite **in-place**.

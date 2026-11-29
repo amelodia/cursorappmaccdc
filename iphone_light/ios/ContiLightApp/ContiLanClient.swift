@@ -19,6 +19,9 @@ actor ContiLanClient {
     private let queue = DispatchQueue(label: "conti.light.lan")
     private var connection: NWConnection?
     private var exchangeId = UUID()
+    /// Un solo colloquio per volta: due letture sulla stessa connessione si mescolano e il telefono crede che il Desktop si sia spento.
+    private var exchangeHeld = false
+    private var exchangeWaiters: [CheckedContinuation<Void, Never>] = []
     private(set) var confirmedRevision: Int = -1
     private var ready = false
     private var keyText = ""
@@ -42,22 +45,33 @@ actor ContiLanClient {
         return keyText
     }
 
-    func forgetPairing() {
+    func forgetPairing() async {
+        await acquireExchange()
         savedToken = ""
         keyText = ""
         deleteStoredKey()
         connection?.cancel()
         connection = nil
         ready = false
+        releaseExchange()
     }
 
     func pairAndPull(code: String) async throws -> [String: Any] {
-        try await ensureConnection(code: code, force: true)
-        return try await pull()
+        try await exclusively {
+            try await ensureConnection(code: code, force: true)
+            return try await pullBody(quiet: false)
+        }
     }
 
-    func pull(quiet: Bool = false) async throws -> [String: Any] {
-        try await ensureConnection(code: "", force: false)
+    func pull(quiet: Bool = false) async throws -> (light: [String: Any], freshlyPaired: Bool) {
+        try await exclusively {
+            let freshlyPaired = try await ensureConnection(code: "", force: false)
+            let light = try await pullBody(quiet: quiet)
+            return (light, freshlyPaired)
+        }
+    }
+
+    private func pullBody(quiet: Bool) async throws -> [String: Any] {
         var message: [String: Any] = ["op": "pull"]
         if quiet {
             message["quiet"] = true
@@ -73,28 +87,32 @@ actor ContiLanClient {
     /// Dice al Mac quante registrazioni sono cambiate, così l'avviso è lo stesso sui due lati.
     func reportExchange(toPhone: Int, toMac: Int) async {
         do {
-            try await ensureConnection(code: "", force: false)
-            _ = try await roundTrip([
-                "op": "result",
-                "to_phone": toPhone,
-                "to_mac": toMac,
-            ])
+            try await exclusively {
+                try await ensureConnection(code: "", force: false)
+                _ = try await roundTrip([
+                    "op": "result",
+                    "to_phone": toPhone,
+                    "to_mac": toMac,
+                ])
+            }
         } catch {
             return
         }
     }
 
-    static func changedCount(from before: [String: String], to after: [String: String]) -> Int {
+    struct RecordRef: Equatable {
+        var aliases: Set<String>
+        var fingerprint: String
+    }
+
+    /// Registrazioni del secondo elenco che sono nuove o diverse. La stessa riga resta la stessa anche se nel frattempo ha ricevuto l'id del cellulare, o se è uscita dalla finestra di un anno.
+    static func changedCount(from before: [RecordRef], to after: [RecordRef]) -> Int {
         var count = 0
-        var seen = Set<String>()
-        for (key, value) in after {
-            seen.insert(key)
-            if before[key] != value {
+        for rec in after {
+            let same = before.filter { !$0.aliases.isDisjoint(with: rec.aliases) }
+            if same.isEmpty || same.allSatisfy({ $0.fingerprint != rec.fingerprint }) {
                 count += 1
             }
-        }
-        for key in before.keys where !seen.contains(key) {
-            count += 1
         }
         return count
     }
@@ -113,6 +131,22 @@ actor ContiLanClient {
         return "Scambio riuscito. " + parts.joined(separator: " ")
     }
 
+    /// Stesso avviso del Desktop quando il cellulare si accoppia, dal punto di vista del cellulare.
+    static func desktopConnectedNotice(toPhone: Int = 0, toMac: Int = 0) -> String {
+        var text = "Collegamento riuscito: il Desktop è collegato."
+        var parts: [String] = []
+        if toPhone > 0 {
+            parts.append(exchangePhrase(toPhone, direction: "Desktop a Cellulare"))
+        }
+        if toMac > 0 {
+            parts.append(exchangePhrase(toMac, direction: "Cellulare a Desktop"))
+        }
+        if !parts.isEmpty {
+            text += " " + parts.joined(separator: " ")
+        }
+        return text
+    }
+
     private static func exchangePhrase(_ count: Int, direction: String) -> String {
         if count == 1 {
             return "1 registrazione aggiunta o modificata da \(direction)."
@@ -123,9 +157,11 @@ actor ContiLanClient {
     /// Il Desktop è aperto e non c'è più nulla da inviare: toglie l'avviso lasciato a programma chiuso.
     func clearPendingNotice() async -> Bool {
         do {
-            try await ensureConnection(code: "", force: false)
-            let reply = try await roundTrip(["op": "pending", "count": 0])
-            return (reply["op"] as? String) == "pending_ok"
+            return try await exclusively {
+                try await ensureConnection(code: "", force: false)
+                let reply = try await roundTrip(["op": "pending", "count": 0])
+                return (reply["op"] as? String) == "pending_ok"
+            }
         } catch {
             return false
         }
@@ -133,22 +169,59 @@ actor ContiLanClient {
 
     /// Numero che cresce a ogni salvataggio del Mac. Non scarica l'elenco.
     func revision() async throws -> Int {
-        try await ensureConnection(code: "", force: false)
-        let reply = try await roundTrip(["op": "revision"])
-        guard (reply["op"] as? String) == "revision_ok" else {
-            throw ContiLanError.message(Self.errorText(reply) ?? "Il Desktop non risponde.")
+        try await exclusively {
+            try await ensureConnection(code: "", force: false)
+            let reply = try await roundTrip(["op": "revision"])
+            guard (reply["op"] as? String) == "revision_ok" else {
+                throw ContiLanError.message(Self.errorText(reply) ?? "Il Desktop non risponde.")
+            }
+            return Self.intValue(reply["revision"])
         }
-        return Self.intValue(reply["revision"])
     }
 
     func push(records: [[String: Any]]) async throws -> [String: Any] {
-        try await ensureConnection(code: "", force: false)
-        let reply = try await roundTrip(["op": "push", "records": records])
-        guard (reply["op"] as? String) == "push_ok", let light = reply["light"] as? [String: Any] else {
-            throw ContiLanError.message(Self.errorText(reply) ?? "Il Desktop non ha confermato il salvataggio.")
+        try await exclusively {
+            try await ensureConnection(code: "", force: false)
+            let reply = try await roundTrip(["op": "push", "records": records])
+            guard (reply["op"] as? String) == "push_ok", let light = reply["light"] as? [String: Any] else {
+                throw ContiLanError.message(Self.errorText(reply) ?? "Il Desktop non ha confermato il salvataggio.")
+            }
+            rememberRevision(reply)
+            return light
         }
-        rememberRevision(reply)
-        return light
+    }
+
+    /// Il salvataggio sul Desktop può durare quanto la finestra (fino a due minuti): non chiudere prima.
+    private static let exchangeTimeoutSeconds: Double = 150
+
+    private func acquireExchange() async {
+        if !exchangeHeld {
+            exchangeHeld = true
+            return
+        }
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            exchangeWaiters.append(cont)
+        }
+    }
+
+    private func releaseExchange() {
+        if !exchangeWaiters.isEmpty {
+            exchangeWaiters.removeFirst().resume()
+            return
+        }
+        exchangeHeld = false
+    }
+
+    private func exclusively<T>(_ body: () async throws -> T) async throws -> T {
+        await acquireExchange()
+        do {
+            let value = try await body()
+            releaseExchange()
+            return value
+        } catch {
+            releaseExchange()
+            throw error
+        }
     }
 
     private func rememberRevision(_ reply: [String: Any]) {
@@ -169,12 +242,20 @@ actor ContiLanClient {
     static func fingerprints(of db: [String: Any]) -> [String: String] {
         var out: [String: String] = [:]
         for rec in records(in: db) {
-            let ident = identity(rec)
-            if !ident.isEmpty {
-                out[ident] = fingerprint(rec)
+            let fp = fingerprint(rec)
+            for key in aliasKeys(rec) {
+                out[key] = fp
             }
         }
         return out
+    }
+
+    static func recordRefs(of db: [String: Any]) -> [RecordRef] {
+        records(in: db).compactMap { rec in
+            let aliases = Set(aliasKeys(rec))
+            if aliases.isEmpty { return nil }
+            return RecordRef(aliases: aliases, fingerprint: fingerprint(rec))
+        }
     }
 
     /// Righe nuove o diverse dall'ultimo colloquio. Se manca l'id del telefono, ne assegna uno.
@@ -187,10 +268,11 @@ actor ContiLanClient {
             for ri in recs.indices {
                 var rec = recs[ri]
                 let fp = fingerprint(rec)
-                var ident = identity(rec)
-                if !ident.isEmpty, baseline[ident] == fp {
+                let keys = aliasKeys(rec)
+                if keys.contains(where: { baseline[$0] == fp }) {
                     continue
                 }
+                var ident = identity(rec)
                 if text(rec["conti_light_record_id"]).isEmpty {
                     rec["conti_light_record_id"] = UUID().uuidString
                     recs[ri] = rec
@@ -210,12 +292,15 @@ actor ContiLanClient {
     }
 
     /// Tiene le righe non ancora confermate dal Mac sopra l'elenco appena scaricato.
+    /// ``confirmed`` è l'ultimo elenco già concordato: una riga uscita dalla finestra di un anno non è una modifica del cellulare.
     static func applyingUnsent(
         _ pending: [String: Any],
-        onto mac: [String: Any]
+        onto mac: [String: Any],
+        confirmed: [String: String]? = nil
     ) -> (merged: [String: Any], unsent: [[String: Any]]) {
         var pendingDb = pending
-        let unsent = dirtyRecords(in: &pendingDb, baseline: fingerprints(of: mac))
+        let baseline = confirmed ?? fingerprints(of: mac)
+        let unsent = dirtyRecords(in: &pendingDb, baseline: baseline)
         guard !unsent.isEmpty else { return (mac, []) }
         var merged = mac
         var years = merged["years"] as? [[String: Any]] ?? []
@@ -253,16 +338,60 @@ actor ContiLanClient {
         return out
     }
 
-    private static func identity(_ rec: [String: Any]) -> String {
+    private static func aliasKeys(_ rec: [String: Any]) -> [String] {
+        var keys: [String] = []
         let rid = text(rec["conti_light_record_id"])
-        if !rid.isEmpty { return "id:\(rid)" }
         let legacy = text(rec["legacy_registration_key"])
-        if !legacy.isEmpty { return "leg:\(legacy)" }
-        return ""
+        if !rid.isEmpty { keys.append("id:\(rid)") }
+        if !legacy.isEmpty { keys.append("leg:\(legacy)") }
+        return keys
+    }
+
+    private static func identity(_ rec: [String: Any]) -> String {
+        aliasKeys(rec).first ?? ""
     }
 
     private static func fingerprint(_ rec: [String: Any]) -> String {
-        fingerprintKeys.map { "\($0)=\(text(rec[$0]))" }.joined(separator: "|")
+        fingerprintKeys.map { "\($0)=\(canonical($0, rec[$0]))" }.joined(separator: "|")
+    }
+
+    private static func canonical(_ key: String, _ value: Any?) -> String {
+        switch key {
+        case "is_cancelled":
+            let raw = text(value).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if raw.isEmpty || raw == "0" || raw == "false" { return "false" }
+            return "true"
+        case "date_iso":
+            let raw = text(value).trimmingCharacters(in: .whitespacesAndNewlines)
+            return raw.count >= 10 ? String(raw.prefix(10)) : raw
+        case "amount_eur":
+            return canonicalAmount(value)
+        case "year":
+            let raw = text(value).trimmingCharacters(in: .whitespacesAndNewlines)
+            if let n = Int(raw.split(separator: ".").first ?? "") { return String(n) }
+            return raw
+        default:
+            return text(value).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+    }
+
+    private static func canonicalAmount(_ value: Any?) -> String {
+        let raw = text(value).trimmingCharacters(in: .whitespacesAndNewlines)
+        if raw.isEmpty { return "" }
+        let negative = raw.hasPrefix("-")
+        let body = raw.replacingOccurrences(of: ",", with: ".").filter { $0.isNumber || $0 == "." }
+        guard var dec = Decimal(string: body, locale: Locale(identifier: "en_US_POSIX")) else {
+            return raw
+        }
+        if negative { dec = -dec }
+        let fmt = NumberFormatter()
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.numberStyle = .decimal
+        fmt.minimumFractionDigits = 2
+        fmt.maximumFractionDigits = 2
+        fmt.usesGroupingSeparator = false
+        let shown = fmt.string(from: dec < 0 ? NSDecimalNumber(decimal: -dec) : NSDecimalNumber(decimal: dec)) ?? body
+        return dec < 0 ? "-" + shown : shown
     }
 
     private static func text(_ value: Any?) -> String {
@@ -281,9 +410,10 @@ actor ContiLanClient {
         }
     }
 
-    private func ensureConnection(code: String, force: Bool) async throws {
+    @discardableResult
+    private func ensureConnection(code: String, force: Bool) async throws -> Bool {
         if !force, ready, connection != nil, !keyText.isEmpty {
-            return
+            return false
         }
         connection?.cancel()
         connection = nil
@@ -313,6 +443,7 @@ actor ContiLanClient {
         guard !keyText.isEmpty else {
             throw ContiLanError.message("Il Desktop non ha consegnato la chiave.")
         }
+        return true
     }
 
     private func storeKey(_ key: String) {
@@ -464,7 +595,7 @@ actor ContiLanClient {
         frame.append(wire)
         let exchange = UUID()
         exchangeId = exchange
-        queue.asyncAfter(deadline: .now() + 20) {
+        queue.asyncAfter(deadline: .now() + Self.exchangeTimeoutSeconds) {
             Task { await self.expireExchange(exchange) }
         }
         do {
@@ -493,6 +624,9 @@ actor ContiLanClient {
             exchangeId = UUID()
             return reply
         } catch {
+            if exchangeId == exchange {
+                exchangeId = UUID()
+            }
             ready = false
             connection?.cancel()
             connection = nil
@@ -526,27 +660,30 @@ actor ContiLanClient {
         guard let connection else {
             throw ContiLanError.message("Nessun collegamento con il Desktop.")
         }
+        let ioQueue = queue
         var got = Data()
         while got.count < count {
+            let need = count - got.count
             let chunk: Data = try await withCheckedThrowingContinuation { cont in
-                connection.receive(minimumIncompleteLength: 1, maximumLength: count - got.count) { data, _, isComplete, error in
-                    if let error {
-                        cont.resume(throwing: error)
-                        return
+                func pump() {
+                    connection.receive(minimumIncompleteLength: 1, maximumLength: need) { data, _, isComplete, error in
+                        if let error {
+                            cont.resume(throwing: error)
+                            return
+                        }
+                        if let data, !data.isEmpty {
+                            cont.resume(returning: data)
+                            return
+                        }
+                        if isComplete {
+                            cont.resume(throwing: ContiLanError.message("Il Desktop ha chiuso il collegamento."))
+                            return
+                        }
+                        // Nessun byte e connessione ancora aperta: non è il Desktop spento.
+                        ioQueue.asyncAfter(deadline: .now() + 0.05) { pump() }
                     }
-                    if let data, !data.isEmpty {
-                        cont.resume(returning: data)
-                        return
-                    }
-                    if isComplete {
-                        cont.resume(throwing: ContiLanError.message("Il Desktop ha chiuso il collegamento."))
-                        return
-                    }
-                    cont.resume(returning: Data())
                 }
-            }
-            if chunk.isEmpty {
-                throw ContiLanError.message("Il Desktop ha chiuso il collegamento.")
+                pump()
             }
             got.append(chunk)
         }

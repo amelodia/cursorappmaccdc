@@ -47,23 +47,46 @@ private enum ContiLightFolderBookmark {
     }
 }
 
-/// Segnaposto su Dropbox: il cellulare ha dati e il desktop non era raggiungibile. Nessuna registrazione dentro.
+private final class ContiLightBackgroundTask {
+    var id: UIBackgroundTaskIdentifier = .invalid
+}
+
+/// Segnaposto su Dropbox: 1 se il cellulare ha registrazioni da inviare, 0 se non ne ha. Il file resta sempre.
+/// L'upload API, dopo «Collega Dropbox», è la scrittura che aggiorna il server.
+/// La copia locale resta: la cache del File Provider spesso non pubblica la revisione.
 private enum ContiLightDesktopWaitingFlag {
     static let fileName = "conti_light_da_inviare.flag"
 
-    static func write(in folder: URL?) {
-        guard let folder, ContiDatabase.folderLooksLikeDesktopDataFolder(folder) else { return }
-        let access = folder.startAccessingSecurityScopedResource()
-        defer { if access { folder.stopAccessingSecurityScopedResource() } }
-        let url = folder.appendingPathComponent(fileName)
-        try? Data("1\n".utf8).write(to: url, options: [])
+    @MainActor
+    static func set(waiting: Bool, in folder: URL?) async {
+        let target = folder ?? ContiLightFolderBookmark.restore()
+        // Lunghezza diversa da «0», così una copia locale non resta identica al file già presente.
+        // Lo spazio finale non conta: il Desktop legge il testo senza spazi.
+        let payload = Data((waiting ? "1\n " : "0\n").utf8)
+        let uploaded = await ContiLightDropboxClient.shared.uploadFlag(payload, folder: target)
+        guard let target else { return }
+        let access = target.startAccessingSecurityScopedResource()
+        let url = target.appendingPathComponent(fileName)
+        let fileAccess = url.startAccessingSecurityScopedResource()
+        try? ContiDatabase.createMarkerFile(payload, at: url)
+        if !uploaded {
+            await waitUntilDropboxTakes(url)
+        }
+        if fileAccess { url.stopAccessingSecurityScopedResource() }
+        if access { target.stopAccessingSecurityScopedResource() }
     }
 
-    static func remove(in folder: URL?) {
-        guard let folder else { return }
-        let access = folder.startAccessingSecurityScopedResource()
-        defer { if access { folder.stopAccessingSecurityScopedResource() } }
-        try? FileManager.default.removeItem(at: folder.appendingPathComponent(fileName))
+    private static func waitUntilDropboxTakes(_ url: URL) async {
+        var sawUpload = false
+        for _ in 0..<24 {
+            let values = try? url.resourceValues(forKeys: [.ubiquitousItemIsUploadingKey])
+            if values?.ubiquitousItemIsUploading == true {
+                sawUpload = true
+            } else if sawUpload {
+                return
+            }
+            try? await Task.sleep(for: .milliseconds(250))
+        }
     }
 }
 
@@ -122,7 +145,7 @@ struct ContentView: View {
     /// Navigazione interna alla sheet Filtri (tap → lista, senza NavigationLink lento).
     @State private var filtriNavigationPath = NavigationPath()
     /// Elenco movimenti: per data o per numero di registrazione (globale).
-    @State private var movimentiListSort: ContiMovimentiListSort = .dateNewestFirst
+    @State private var movimentiListSort: ContiMovimentiListSort = .registrationNewestFirst
     /// Se attivo, dopo un accesso con password riuscito la password viene salvata nel Keychain per Face ID / Touch ID.
     @AppStorage("ContiLight.savePasswordForBiometrics") private var savePasswordForBiometrics = false
     /// Messaggio lungo (come più ``showinfo`` sul desktop) dopo materializzazione periodiche.
@@ -142,11 +165,19 @@ struct ContentView: View {
     /// Codice del primo accoppiamento. Dopo, il telefono rientra da solo.
     @State private var provaCode = ""
     @State private var provaLanActive = false
+    /// Vero durante il primo allineamento dopo l'accesso: il controllo periodico non deve parlare sul filo insieme a quello.
+    @State private var lanOpeningSync = false
     @State private var lanFingerprints: [String: String] = [:]
+    @State private var lanBaselineRefs: [ContiLanClient.RecordRef] = []
     @State private var lanClient = ContiLanClient()
     @State private var lanTokenKnown = false
     @State private var lanNoticeText = ""
     @State private var lanNoticePresented = false
+    @State private var dropboxLinked = false
+    @State private var showDropboxLink = false
+    @State private var showCollegamentiWarning = false
+    @State private var showCollegamentiPage = false
+    @State private var collegamentiNote = ""
 
     private enum MovimentiFiltriPick: Hashable {
         case category
@@ -176,7 +207,7 @@ struct ContentView: View {
                         email: email,
                         password: password,
                         onPersisted: { updatedDb, _, note in
-                            rememberSessionForDropboxFlush(updatedDb, note: note)
+                            await rememberSessionForDropboxFlush(updatedDb, note: note)
                         }
                     )
                 case .modifica(let legacyKey):
@@ -189,7 +220,7 @@ struct ContentView: View {
                         email: email,
                         password: password,
                         onPersisted: { updatedDb, _, note in
-                            rememberSessionForDropboxFlush(updatedDb, note: note)
+                            await rememberSessionForDropboxFlush(updatedDb, note: note)
                         },
                         editingLegacyKey: legacyKey
                     )
@@ -197,6 +228,11 @@ struct ContentView: View {
             }
         }
         .background(Color(uiColor: .systemGroupedBackground))
+        .sheet(isPresented: $showDropboxLink, onDismiss: {
+            dropboxLinked = ContiLightDropboxStore.isLinked()
+        }) {
+            ContiLightDropboxLinkSheet()
+        }
         .onChange(of: loggedInSessionDb == nil) { _, noSession in
             if noSession {
                 movimentiPath = NavigationPath()
@@ -219,6 +255,7 @@ struct ContentView: View {
             }
             applySavedLoginEmailIfNeeded()
             refreshKeyStatus()
+            dropboxLinked = ContiLightDropboxStore.isLinked()
             Task { lanTokenKnown = await lanClient.hasSavedToken() }
         }
         .task(id: provaLanActive) {
@@ -236,9 +273,25 @@ struct ContentView: View {
                     Task { @MainActor in
                         await refreshLanIfLoggedIn(quiet: true)
                     }
-                } else if phase == .background {
+                } else if phase == .inactive || phase == .background {
+                    let hasUnsent = FileManager.default.fileExists(
+                        atPath: ContiDatabase.lanUnsentSessionEncURL().path
+                    )
+                    guard lightDropboxDirty || hasUnsent else { return }
+                    let app = UIApplication.shared
+                    let flagTask = ContiLightBackgroundTask()
+                    flagTask.id = app.beginBackgroundTask(withName: "ContiLightFlag") {
+                        app.endBackgroundTask(flagTask.id)
+                    }
+                    let runFlush = phase == .background
                     Task { @MainActor in
-                        await flushLanIfDirty()
+                        await ContiLightDesktopWaitingFlag.set(waiting: true, in: dataFolderURL)
+                        if runFlush {
+                            await flushLanIfDirty()
+                        }
+                        if flagTask.id != .invalid {
+                            app.endBackgroundTask(flagTask.id)
+                        }
                     }
                 }
                 return
@@ -388,13 +441,21 @@ struct ContentView: View {
                     TextField("Codice di 6 cifre", text: $provaCode)
                         .keyboardType(.numberPad)
                 }
-                if lanTokenKnown {
-                    Button("Dimentica l'accoppiamento") {
-                        Task {
-                            await lanClient.forgetPairing()
-                            lanTokenKnown = false
-                        }
-                    }
+                Button("Collegamenti") {
+                    collegamentiNote = ""
+                    showCollegamentiWarning = true
+                }
+            }
+            Section("Avviso al Desktop") {
+                if dropboxLinked {
+                    Text("Dropbox è collegato: se il Desktop è spento, l'avviso arriva sul server.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("Collega Dropbox una volta: il file di avviso viene scritto sul server, non solo nella cache del telefono.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                    Button("Collega Dropbox") { showDropboxLink = true }
                 }
             }
             Section {
@@ -407,6 +468,16 @@ struct ContentView: View {
         .scrollContentBackground(.visible)
         .navigationTitle("Conti di casa")
         .navigationBarTitleDisplayMode(.inline)
+        .alert(
+            "Attenzione, se scolleghi i dispositivi limiti seriamente la funzionalità di questa app.",
+            isPresented: $showCollegamentiWarning
+        ) {
+            Button("Annulla", role: .cancel) {}
+            Button("Continua") { showCollegamentiPage = true }
+        }
+        .navigationDestination(isPresented: $showCollegamentiPage) {
+            collegamentiPage
+        }
         .sheet(item: $lightFilePickRequest) { _ in
             DocumentFilePickerRepresentable(
                 onPick: { url in
@@ -486,6 +557,37 @@ struct ContentView: View {
             )
             .ignoresSafeArea()
         }
+    }
+
+    private var collegamentiPage: some View {
+        Form {
+            Section {
+                Button("Dimentica l'accoppiamento", role: .destructive) {
+                    Task {
+                        await lanClient.forgetPairing()
+                        lanTokenKnown = false
+                        collegamentiNote = "Accoppiamento dimenticato. Al prossimo accesso serve di nuovo il codice di 6 cifre."
+                    }
+                }
+                .disabled(!lanTokenKnown)
+                Button("Scollega Dropbox", role: .destructive) {
+                    ContiLightDropboxStore.clearTokens()
+                    dropboxLinked = false
+                    collegamentiNote = "Dropbox scollegato. L'avviso non arriva più sul server."
+                    message = collegamentiNote
+                }
+                .disabled(!dropboxLinked)
+            } footer: {
+                Text(
+                    collegamentiNote.isEmpty
+                        ? "Qui si interrompe l'accoppiamento con il Desktop e il collegamento Dropbox usato per l'avviso."
+                        : collegamentiNote
+                )
+            }
+        }
+        .formStyle(.grouped)
+        .navigationTitle("Collegamenti")
+        .navigationBarTitleDisplayMode(.inline)
     }
 
     private func refreshKeyStatus() {
@@ -737,6 +839,13 @@ struct ContentView: View {
 
     private var recordsList: some View {
         List {
+            if !dropboxLinked {
+                Section {
+                    Button("Collega Dropbox per l'avviso") { showDropboxLink = true }
+                } footer: {
+                    Text("Senza questo collegamento il Desktop non può avvisarti che il telefono ha registrazioni da inviare.")
+                }
+            }
             Section {
                 if filteredMovimentiRecords.isEmpty {
                     ContentUnavailableView(
@@ -754,11 +863,12 @@ struct ContentView: View {
                 }
             } header: {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("Conti di casa — \(movimentiDisplayName)")
+                    redHeaderLine("Conti di casa \(movimentiDisplayName)")
                         .font(.headline)
-                    Text(italianLongToday())
+                    redHeaderLine(movimentiSortCaption)
                         .font(.subheadline)
-                        .foregroundStyle(.secondary)
+                    redHeaderLine(italianLongToday())
+                        .font(.subheadline)
                     if showMovimentiEditHint {
                         Text(
                             "Tieni premuto su una riga (almeno ½ secondo) o scorri a sinistra → Modifica per correggere o annullare una registrazione (anche creata sul desktop). "
@@ -958,6 +1068,22 @@ struct ContentView: View {
         return nil
     }
 
+    /// Il colore sta nel testo: l’intestazione della lista altrimenti lo rimette in grigio.
+    private func redHeaderLine(_ value: String) -> Text {
+        var line = AttributedString(value)
+        line.foregroundColor = .red
+        return Text(line)
+    }
+
+    private var movimentiSortCaption: String {
+        switch movimentiListSort {
+        case .registrationNewestFirst:
+            return "Per ordine di registrazione"
+        case .dateNewestFirst:
+            return "Per ordine di data"
+        }
+    }
+
     private func italianLongToday() -> String {
         let f = DateFormatter()
         f.locale = Locale(identifier: "it_IT")
@@ -1004,6 +1130,8 @@ struct ContentView: View {
         message = "Apro l'elenco…"
         let code = provaCode
         Task { @MainActor in
+            lanOpeningSync = true
+            defer { lanOpeningSync = false }
             let opened = await openProvaFromLastSession(emailTrim: emailTrim, passwordTrim: passwordTrim)
             isBusy = false
             if opened {
@@ -1023,7 +1151,7 @@ struct ContentView: View {
             } catch {
                 let detail = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
                 message = "Per la prima apertura il Desktop deve essere acceso. \(detail)"
-                leaveDesktopWaitingFlagIfNeeded()
+                await leaveDesktopWaitingFlagIfNeeded()
             }
         }
     }
@@ -1031,32 +1159,46 @@ struct ContentView: View {
     /// Dopo l'apertura, allinea l'elenco con il Mac senza tenere ferma la schermata di accesso.
     private func syncProvaAfterOpen(code: String, emailTrim: String, passwordTrim: String) async {
         message = "Sincronizzo con il Desktop…"
-        do {
-            let light = try await lanClient.pairAndPull(code: code)
-            guard ContiDatabase.tryLogin(db: light, email: emailTrim, password: passwordTrim) != nil else {
-                message = "Password non riconosciuta sul Desktop."
-                return
-            }
-            await adoptMacLight(light, emailTrim: emailTrim, fresh: false)
-        } catch {
-            if isMacAppClosed(error) {
-                if lightDropboxDirty {
-                    await flushLanIfDirty()
+        var lastError: Error?
+        for attempt in 1...2 {
+            do {
+                let light = try await lanClient.pairAndPull(code: code)
+                guard ContiDatabase.tryLogin(db: light, email: emailTrim, password: passwordTrim) != nil else {
+                    message = "Password non riconosciuta sul Desktop."
+                    return
                 }
-                message = macClosedSyncMessage
-                leaveDesktopWaitingFlagIfNeeded()
-                if !lanMacClosedNoticeShown {
-                    lanMacClosedNoticeShown = true
-                    lanNoticeText = macClosedSyncMessage
-                    lanNoticePresented = true
-                }
+                await adoptMacLight(light, emailTrim: emailTrim, fresh: false)
                 return
+            } catch {
+                lastError = error
+                if isMacAppClosed(error) || isDesktopNotListening(error) || attempt == 2 {
+                    break
+                }
             }
+        }
+        guard let error = lastError else { return }
+        if isMacAppClosed(error) {
+            if lightDropboxDirty {
+                await flushLanIfDirty()
+            }
+            message = macClosedSyncMessage
+            await leaveDesktopWaitingFlagIfNeeded()
+            if !lanMacClosedNoticeShown {
+                lanMacClosedNoticeShown = true
+                lanNoticeText = macClosedSyncMessage
+                lanNoticePresented = true
+            }
+            return
+        }
+        if isDesktopNotListening(error) {
             message = "Desktop spento. L'elenco resta quello del cellulare."
             lanNoticeText = "Desktop spento. Le registrazioni nuove restano sul cellulare e si inviano quando il Desktop è acceso."
-            leaveDesktopWaitingFlagIfNeeded()
-            lanNoticePresented = true
+        } else {
+            message = "Scambio interrotto. L'elenco resta quello del cellulare."
+            lanNoticeText = "Scambio interrotto. Il Desktop è acceso: le registrazioni restano sul cellulare e si rinviano da sole."
         }
+        await leaveDesktopWaitingFlagIfNeeded()
+        lanNoticePresented = true
     }
 
     private func adoptMacLight(_ light: [String: Any], emailTrim: String, fresh: Bool) async {
@@ -1071,21 +1213,29 @@ struct ContentView: View {
         var session = light
         var stillUnsent = false
         var sentCount = 0
-        let previousMac = lanFingerprints
+        let previousRefs = lanBaselineRefs
         let key = await lanClient.encryptionKey()
         lanKeyText = key
         if !key.isEmpty, let pending = try? ContiDatabase.loadLanUnsentSession(keyString: key) {
-            let applied = ContiLanClient.applyingUnsent(pending, onto: light)
+            let confirmed = previousRefs.isEmpty ? nil : lanFingerprints
+            let applied = ContiLanClient.applyingUnsent(pending, onto: light, confirmed: confirmed)
             if applied.unsent.isEmpty {
                 ContiDatabase.removeLanUnsentSession(ifGeneration: ContiDatabase.lanUnsentGenerationNow())
             } else {
-                do {
-                    session = try await lanClient.push(records: applied.unsent)
-                    ContiDatabase.removeLanUnsentSession(ifGeneration: ContiDatabase.lanUnsentGenerationNow())
-                    sentCount = applied.unsent.count
-                } catch {
-                    session = applied.merged
-                    stillUnsent = true
+                for attempt in 1...2 {
+                    do {
+                        session = try await lanClient.push(records: applied.unsent)
+                        ContiDatabase.removeLanUnsentSession(ifGeneration: ContiDatabase.lanUnsentGenerationNow())
+                        sentCount = applied.unsent.count
+                        stillUnsent = false
+                        break
+                    } catch {
+                        session = applied.merged
+                        stillUnsent = true
+                        if isMacAppClosed(error) || attempt == 2 {
+                            break
+                        }
+                    }
                 }
             }
         }
@@ -1093,25 +1243,28 @@ struct ContentView: View {
         sessionKeyURL = nil
         sessionLightEncURL = nil
         lightDropboxDirty = stillUnsent
-        lanFingerprints = ContiLanClient.fingerprints(of: stillUnsent ? light : session)
+        noteLanBaseline(stillUnsent ? light : session)
         loggedInRecords = ContiDatabase.displayRecords(from: session, sort: movimentiListSort)
         movimentiDisplayName = ContiDatabase.displayNameForHeader(db: session, email: emailTrim)
         rememberLanSnapshot(stillUnsent ? light : session)
         let fromMac = ContiLanClient.changedCount(
-            from: previousMac,
-            to: ContiLanClient.fingerprints(of: light)
+            from: previousRefs,
+            to: ContiLanClient.recordRefs(of: light)
         )
         if stillUnsent {
-            message = "Registrazioni ancora solo sul cellulare. Si inviano quando il Desktop risponde."
-            lanNoticeText = "Le registrazioni immesse col Desktop spento sono ancora sul cellulare."
-            leaveDesktopWaitingFlagIfNeeded()
+            message = "Registrazioni ancora solo sul cellulare. Si inviano quando il Desktop conferma."
+            lanNoticeText = "Il Desktop è acceso, ma non ha confermato il salvataggio. Le registrazioni restano sul cellulare e si rinviano da sole."
+            await leaveDesktopWaitingFlagIfNeeded()
+            lanNoticePresented = true
         } else {
             message = "Collegato al Desktop."
-            clearDesktopWaitingFlag()
-            lanNoticeText = ContiLanClient.exchangeNotice(toPhone: fromMac, toMac: sentCount)
-            await lanClient.reportExchange(toPhone: fromMac, toMac: sentCount)
+            await clearDesktopWaitingFlag()
+            lanNoticeText = ContiLanClient.desktopConnectedNotice(toPhone: fromMac, toMac: sentCount)
+            if fromMac > 0 || sentCount > 0 {
+                await lanClient.reportExchange(toPhone: fromMac, toMac: sentCount)
+            }
+            lanNoticePresented = true
         }
-        lanNoticePresented = true
         lanTokenKnown = await lanClient.hasSavedToken()
     }
 
@@ -1143,13 +1296,18 @@ struct ContentView: View {
         sessionKeyURL = nil
         sessionLightEncURL = nil
         lightDropboxDirty = stillUnsent
-        lanFingerprints = ContiLanClient.fingerprints(of: last ?? [:])
+        noteLanBaseline(last ?? [:])
         loggedInRecords = ContiDatabase.displayRecords(from: session, sort: movimentiListSort)
         movimentiDisplayName = ContiDatabase.displayNameForHeader(db: session, email: emailTrim)
         message = "Elenco del cellulare."
         lanNoticePresented = false
         lanTokenKnown = await lanClient.hasSavedToken()
         return true
+    }
+
+    private func noteLanBaseline(_ db: [String: Any]) {
+        lanFingerprints = ContiLanClient.fingerprints(of: db)
+        lanBaselineRefs = ContiLanClient.recordRefs(of: db)
     }
 
     private func rememberLanSnapshot(_ db: [String: Any]) {
@@ -1210,7 +1368,7 @@ struct ContentView: View {
     /// Default: risolve di nuovo il path `*_light.enc` (Importo allineato al file su disco dopo sync Dropbox / Files).
     /// `forceCloudRedownload`: scarta la copia File Provider e riscarica (Aggiorna / pull); non usarlo a ogni ritorno in primo piano.
     private func pollLanRevision() async {
-        guard provaLanActive, !isBusy, !isRefreshingSession else { return }
+        guard provaLanActive, !isBusy, !isRefreshingSession, !lanOpeningSync else { return }
         if lightDropboxDirty {
             await flushLanIfDirty()
         }
@@ -1218,18 +1376,20 @@ struct ContentView: View {
     }
 
     private func refreshLanIfLoggedIn(quiet: Bool = false) async {
-        guard provaLanActive, loggedInSessionDb != nil, !isBusy, !isRefreshingSession else { return }
+        guard provaLanActive, loggedInSessionDb != nil, !isBusy, !isRefreshingSession, !lanOpeningSync else { return }
         isRefreshingSession = true
         defer { isRefreshingSession = false }
         do {
             let previousShown = ContiLanClient.fingerprints(
                 of: (loggedInSessionDb as? [String: Any]) ?? [:]
             )
-            let light = try await lanClient.pull(quiet: quiet)
+            let pulled = try await lanClient.pull(quiet: quiet)
+            let light = pulled.light
             var session = light
             if lightDropboxDirty, !lanKeyText.isEmpty,
                let pending = try? ContiDatabase.loadLanUnsentSession(keyString: lanKeyText) {
-                let applied = ContiLanClient.applyingUnsent(pending, onto: light)
+                let confirmed = lanFingerprints.isEmpty ? nil : lanFingerprints
+                let applied = ContiLanClient.applyingUnsent(pending, onto: light, confirmed: confirmed)
                 session = applied.merged
                 if applied.unsent.isEmpty {
                     lightDropboxDirty = false
@@ -1240,13 +1400,22 @@ struct ContentView: View {
                 lanDidClearPending = await lanClient.clearPendingNotice()
             }
             let fromMac = ContiLanClient.changedCount(
-                from: lanFingerprints,
-                to: ContiLanClient.fingerprints(of: light)
+                from: lanBaselineRefs,
+                to: ContiLanClient.recordRefs(of: light)
             )
             let shown = ContiLanClient.fingerprints(of: session)
             lastScenePhaseRefreshAt = Date()
-            lanFingerprints = ContiLanClient.fingerprints(of: light)
-            if fromMac > 0 || !quiet {
+            if fromMac > 0 {
+                noteLanBaseline(light)
+                rememberLanSnapshot(light)
+            }
+            if pulled.freshlyPaired {
+                lanNoticeText = ContiLanClient.desktopConnectedNotice(toPhone: fromMac, toMac: 0)
+                if fromMac > 0 {
+                    await lanClient.reportExchange(toPhone: fromMac, toMac: 0)
+                }
+                lanNoticePresented = true
+            } else if fromMac > 0 || !quiet {
                 lanNoticeText = ContiLanClient.exchangeNotice(toPhone: fromMac, toMac: 0)
                 lanNoticePresented = true
                 await lanClient.reportExchange(toPhone: fromMac, toMac: 0)
@@ -1255,17 +1424,27 @@ struct ContentView: View {
             loggedInSessionDb = session as NSDictionary
             loggedInRecords = ContiDatabase.displayRecords(from: session, sort: movimentiListSort)
             movimentiDisplayName = ContiDatabase.displayNameForHeader(db: session, email: email)
-            rememberLanSnapshot(light)
         } catch {
+            if lightDropboxDirty {
+                await leaveDesktopWaitingFlagIfNeeded()
+            }
             if !quiet {
                 message = "Desktop non raggiungibile. Le registrazioni restano sul cellulare."
-                leaveDesktopWaitingFlagIfNeeded()
             }
         }
     }
 
-    private func flushLanIfDirty() async {
-        guard provaLanActive, lightDropboxDirty, var db = loggedInSessionDb as? [String: Any] else { return }
+    private enum LanFlushOutcome {
+        case saved
+        case notConnected
+        case appClosed
+        case interrupted
+    }
+
+    private func flushLanIfDirty(announce: Bool = true) async -> LanFlushOutcome {
+        guard provaLanActive, lightDropboxDirty, var db = loggedInSessionDb as? [String: Any] else {
+            return .interrupted
+        }
         let generation = ContiDatabase.lanUnsentGenerationNow()
         let dirty = ContiLanClient.dirtyRecords(in: &db, baseline: lanFingerprints)
         loggedInSessionDb = db as NSDictionary
@@ -1273,40 +1452,64 @@ struct ContentView: View {
             ContiDatabase.removeLanUnsentSession(ifGeneration: generation)
             if ContiDatabase.lanUnsentGenerationNow() == generation {
                 lightDropboxDirty = false
-                lanFingerprints = ContiLanClient.fingerprints(of: db)
-                clearDesktopWaitingFlag()
+                noteLanBaseline(db)
             }
-            return
+            return .saved
         }
         do {
             let light = try await lanClient.push(records: dirty)
             if ContiDatabase.lanUnsentGenerationNow() == generation {
                 loggedInSessionDb = light as NSDictionary
                 loggedInRecords = ContiDatabase.displayRecords(from: light, sort: movimentiListSort)
-                lanFingerprints = ContiLanClient.fingerprints(of: light)
+                noteLanBaseline(light)
                 ContiDatabase.removeLanUnsentSession(ifGeneration: generation)
                 lightDropboxDirty = false
                 rememberLanSnapshot(light)
             }
             message = "Salvate sul Desktop."
-            clearDesktopWaitingFlag()
-            lanNoticeText = ContiLanClient.exchangeNotice(toPhone: 0, toMac: dirty.count)
-            lanNoticePresented = true
+            await clearDesktopWaitingFlag()
+            if announce {
+                lanNoticeText = ContiLanClient.exchangeNotice(toPhone: 0, toMac: dirty.count)
+                lanNoticePresented = true
+            }
             lanMacClosedNoticeShown = false
+            return .saved
         } catch {
+            await leaveDesktopWaitingFlagIfNeeded()
             if isMacAppClosed(error) {
                 message = macClosedSyncMessage
-                leaveDesktopWaitingFlagIfNeeded()
-                if !lanMacClosedNoticeShown {
+                if announce, !lanMacClosedNoticeShown {
                     lanMacClosedNoticeShown = true
                     lanNoticeText = macClosedSyncMessage
                     lanNoticePresented = true
                 }
-                return
+                return .appClosed
             }
-            let detail = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
-            message = "Registrazioni ancora solo sul cellulare. \(detail)"
-            leaveDesktopWaitingFlagIfNeeded()
+            if isDesktopNotListening(error) {
+                return .notConnected
+            }
+            if announce {
+                let detail = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                message = "Registrazioni ancora solo sul cellulare. \(detail)"
+            }
+            return .interrupted
+        }
+    }
+
+    private func lanDeliveryNote(original: String, outcome: LanFlushOutcome) -> String {
+        let cancellation = original.hasPrefix("Annullamento")
+        switch outcome {
+        case .saved:
+            return cancellation
+                ? "Annullamento salvato sul Desktop."
+                : "Registrazione salvata sul Desktop."
+        case .appClosed:
+            return macClosedSyncMessage
+        case .notConnected, .interrupted:
+            if cancellation {
+                return "L'annullamento resta sul cellulare perché il Desktop non è collegato. Sarà inviato al Desktop quando il collegamento sarà attivato."
+            }
+            return "La registrazione resta sul cellulare perché il Desktop non è collegato. Sarà inviata al Desktop quando il collegamento sarà attivato."
         }
     }
 
@@ -1319,16 +1522,19 @@ struct ContentView: View {
         return detail.contains("app_chiusa")
     }
 
-    private func leaveDesktopWaitingFlagIfNeeded() {
-        guard lightDropboxDirty else {
-            clearDesktopWaitingFlag()
-            return
-        }
-        ContiLightDesktopWaitingFlag.write(in: dataFolderURL)
+    /// Il servizio non compare in rete, oppure il collegamento non si apre. Diverso da un colloquio interrotto a Desktop acceso.
+    private func isDesktopNotListening(_ error: Error) -> Bool {
+        let detail = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+        return detail.contains("non è in ascolto") || detail.contains("non risponde")
     }
 
-    private func clearDesktopWaitingFlag() {
-        ContiLightDesktopWaitingFlag.remove(in: dataFolderURL)
+    private func leaveDesktopWaitingFlagIfNeeded() async {
+        guard lightDropboxDirty else { return }
+        await ContiLightDesktopWaitingFlag.set(waiting: true, in: dataFolderURL)
+    }
+
+    private func clearDesktopWaitingFlag() async {
+        await ContiLightDesktopWaitingFlag.set(waiting: false, in: dataFolderURL)
     }
 
     private func refreshLightSessionIfLoggedIn(forceReResolveEnc: Bool = true, forceCloudRedownload: Bool = false) async {
@@ -1411,7 +1617,8 @@ struct ContentView: View {
     }
 
     /// Tiene la sessione in memoria e ne fa una copia cifrata fuori da Dropbox.
-    private func rememberSessionForDropboxFlush(_ db: [String: Any], note: String) {
+    /// Con il Desktop in rete, il testo restituito dice se la riga è arrivata o se resta sul cellulare.
+    private func rememberSessionForDropboxFlush(_ db: [String: Any], note: String) async -> String {
         if provaLanActive {
             loggedInSessionDb = db as NSDictionary
             loggedInRecords = ContiDatabase.displayRecords(from: db, sort: movimentiListSort)
@@ -1420,23 +1627,27 @@ struct ContentView: View {
             if !lanKeyText.isEmpty {
                 _ = try? ContiDatabase.saveLanUnsentSession(db: db, keyString: lanKeyText)
             }
-            Task { @MainActor in
-                if lanKeyText.isEmpty {
-                    let key = await lanClient.encryptionKey()
-                    lanKeyText = key
-                    if !key.isEmpty {
-                        _ = try? ContiDatabase.saveLanUnsentSession(db: db, keyString: key)
-                    }
+            if lanKeyText.isEmpty {
+                let key = await lanClient.encryptionKey()
+                lanKeyText = key
+                if !key.isEmpty {
+                    _ = try? ContiDatabase.saveLanUnsentSession(db: db, keyString: key)
                 }
-                await flushLanIfDirty()
             }
-            return
+            await ContiLightDesktopWaitingFlag.set(waiting: true, in: dataFolderURL)
+            let outcome = await flushLanIfDirty(announce: false)
+            if outcome != .saved {
+                await ContiLightDesktopWaitingFlag.set(waiting: true, in: dataFolderURL)
+            }
+            let shown = lanDeliveryNote(original: note, outcome: outcome)
+            message = shown
+            return shown
         }
         loggedInSessionDb = db as NSDictionary
         loggedInRecords = ContiDatabase.displayRecords(from: db, sort: movimentiListSort)
         lightDropboxDirty = true
         message = note
-        guard let folder = dataFolderURL, let key = sessionKeyURL else { return }
+        guard let folder = dataFolderURL, let key = sessionKeyURL else { return note }
         DispatchQueue.global(qos: .utility).async {
             let access = folder.startAccessingSecurityScopedResource()
             defer {
@@ -1445,6 +1656,7 @@ struct ContentView: View {
             guard access else { return }
             try? ContiDatabase.savePendingLightSession(db: db, keyURL: key)
         }
+        return note
     }
 
     /// Scrive ``*_light.enc`` una sola volta, con tutte le registrazioni della sessione.
