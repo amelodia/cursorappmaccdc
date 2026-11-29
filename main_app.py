@@ -37624,6 +37624,8 @@ def main() -> None:
             pass
         return
 
+    atexit.register(release_data_workspace_lock, data_dir)
+
     import light_lan_sync
 
     light_lan_sync.prepare_gui_listen(data_dir)
@@ -37640,7 +37642,6 @@ def main() -> None:
 
     root.after(_WORKSPACE_LOCK_HEARTBEAT_MS, _workspace_lock_heartbeat_tick)
 
-    atexit.register(release_data_workspace_lock, data_dir)
     try:
         _assert_no_dropbox_conflicted_enc_files(data_dir / "conti_utente_placeholder.enc")
     except Exception as exc:
@@ -37696,6 +37697,7 @@ def main() -> None:
         except Exception:
             print("Configurazione posta annullata.", file=sys.stderr)
         print("Avvio interrotto: startup mail gate non completato.", file=sys.stderr)
+        release_data_workspace_lock(data_dir)
         try:
             root.destroy()
         except Exception:
@@ -37711,6 +37713,7 @@ def main() -> None:
         except Exception:
             print("Primo accesso non completato o annullato.", file=sys.stderr)
         print("Avvio interrotto: wizard primo accesso non completato.", file=sys.stderr)
+        release_data_workspace_lock(data_dir)
         try:
             root.destroy()
         except Exception:
@@ -37757,6 +37760,7 @@ def main() -> None:
         except Exception:
             print("Accesso annullato.", file=sys.stderr)
         print("Avvio interrotto: login annullato.", file=sys.stderr)
+        release_data_workspace_lock(data_dir)
         try:
             root.destroy()
         except Exception:
@@ -37835,6 +37839,7 @@ def main() -> None:
             )
         except Exception:
             pass
+        release_data_workspace_lock(data_dir)
         try:
             root.destroy()
         except Exception:

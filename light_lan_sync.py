@@ -108,98 +108,6 @@ def mdns_announcement_packet(
     return header + b"".join(records)
 
 
-def _windows_dns_service_register(name: str, port: int, ip: str) -> tuple | None:
-    """Pubblica il servizio col resolver di Windows, così l'annuncio esce dalla porta 5353.
-
-    Sul Mac non viene chiamata: lì l'ascolto resta ``dns-sd``.
-    """
-    if sys.platform != "win32":
-        return None
-    try:
-        import ctypes
-        from ctypes import wintypes
-
-        dnsapi = ctypes.WinDLL("dnsapi")
-        dword = wintypes.DWORD
-        word = wintypes.WORD
-        construct = dnsapi.DnsServiceConstructInstance
-        construct.argtypes = [
-            ctypes.c_wchar_p,
-            ctypes.c_wchar_p,
-            ctypes.POINTER(dword),
-            ctypes.c_void_p,
-            word,
-            word,
-            word,
-            dword,
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-        ]
-        construct.restype = ctypes.c_void_p
-        host_label = socket.gethostname().split(".")[0]
-        host_label = "".join(ch if ch.isalnum() or ch == "-" else "-" for ch in host_label).strip("-")
-        host = f"{host_label or 'conti-di-casa'}.local"
-        instance_name = f"{name}.{SERVICE_TYPE}.local"
-        addr = struct.unpack("<I", socket.inet_aton(ip))[0]
-        ips = (dword * 2)(addr, 0)
-        instance = construct(
-            instance_name,
-            host,
-            ctypes.cast(ips, ctypes.POINTER(dword)),
-            None,
-            port,
-            0,
-            0,
-            0,
-            None,
-            None,
-        )
-        if not instance:
-            return None
-        complete = ctypes.WINFUNCTYPE(None, dword, ctypes.c_void_p, ctypes.c_void_p)
-
-        class _Request(ctypes.Structure):
-            _fields_ = [
-                ("Version", ctypes.c_ulong),
-                ("InterfaceIndex", ctypes.c_ulong),
-                ("pServiceInstance", ctypes.c_void_p),
-                ("pRegisterCompletionCallback", complete),
-                ("pQueryContext", ctypes.c_void_p),
-                ("hCredentials", ctypes.c_void_p),
-                ("unicastEnabled", ctypes.c_int),
-            ]
-
-        class _Cancel(ctypes.Structure):
-            _fields_ = [("reserved", ctypes.c_void_p)]
-
-        done = threading.Event()
-        status = {"code": 1}
-
-        def _on_done(code, _ctx, _inst) -> None:
-            status["code"] = int(code)
-            done.set()
-
-        callback = complete(_on_done)
-        request = _Request()
-        request.Version = 1
-        request.InterfaceIndex = 0
-        request.pServiceInstance = instance
-        request.pRegisterCompletionCallback = callback
-        request.unicastEnabled = 0
-        cancel = _Cancel()
-        register = dnsapi.DnsServiceRegister
-        register.argtypes = [ctypes.POINTER(_Request), ctypes.POINTER(_Cancel)]
-        register.restype = dword
-        if int(register(ctypes.byref(request), ctypes.byref(cancel))) != 0:
-            return None
-        done.wait(timeout=3)
-        if status["code"] != 0:
-            return None
-        return (dnsapi, callback, request, cancel, ips, instance)
-    except Exception:
-        return None
-
-
 class _WindowsMdnsAnnouncer:
     """Annuncio Bonjour senza dns-sd, che su Windows non c'è. Il Mac non usa questa classe."""
 
@@ -209,7 +117,6 @@ class _WindowsMdnsAnnouncer:
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._sock: socket.socket | None = None
-        self._system: tuple | None = None
 
     def start(self) -> None:
         self._thread = threading.Thread(target=self._run, name="conti-light-mdns", daemon=True)
@@ -226,21 +133,6 @@ class _WindowsMdnsAnnouncer:
         thread = self._thread
         if thread is not None:
             thread.join(timeout=2)
-        self._release_system()
-
-    def _release_system(self) -> None:
-        held = self._system
-        self._system = None
-        if not held:
-            return
-        dnsapi, _callback, request, cancel = held[:4]
-        try:
-            import ctypes
-
-            deregister = dnsapi.DnsServiceDeRegister
-            deregister(ctypes.byref(request), ctypes.byref(cancel))
-        except Exception:
-            pass
 
     def _send(self, sock: socket.socket, packet: bytes) -> None:
         try:
@@ -249,15 +141,13 @@ class _WindowsMdnsAnnouncer:
             pass
 
     def _run(self) -> None:
-        ip = _lan_ipv4()
-        if not ip or self.port <= 0:
+        try:
+            ip = _lan_ipv4()
+            if not ip or self.port <= 0:
+                return
+            self._run_socket(ip)
+        except Exception:
             return
-        system = _windows_dns_service_register(self.name, self.port, ip)
-        if system is not None:
-            self._system = system
-            self._stop.wait()
-            return
-        self._run_socket(ip)
 
     def _run_socket(self, ip: str) -> None:
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
