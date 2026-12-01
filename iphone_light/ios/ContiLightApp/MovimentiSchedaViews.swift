@@ -792,6 +792,10 @@ struct ContiLightNuovoMovimentoSchedaView: View {
                         LabeledContent("Nota") {
                             TextField("Nota registrazione", text: $noteText)
                                 .focused($focusedField, equals: .note)
+                                .onChange(of: focusedField) { _, field in
+                                    guard field == .note else { return }
+                                    placeCursorAfterAutNote()
+                                }
                         }
                     }
                     Section {
@@ -854,26 +858,20 @@ struct ContiLightNuovoMovimentoSchedaView: View {
         }
         .onChange(of: pickedDate) { _, d in
             dateText = ContiDatabase.italianDateDisplayFromIso(ContiDatabase.isoDateStringFromDateLocal(d))
+            applyGiroDefaultNoteIfNeeded()
         }
         .onChange(of: catCode) { _, newVal in
             if let c = lists?.categorie.first(where: { $0.code == newVal }) {
                 let isG = ContiDatabase.isGirataContoContoDisplayName(c.displayName)
                 if !isG {
-                    if noteText.trimmingCharacters(in: .whitespacesAndNewlines) == "Giroconto" {
-                        noteText = ""
-                    }
+                    clearGiroNotePreset()
                     if isVirtualeConto(acc1Row), !virtualeDischargeActive {
                         acc1Code = cassaAccountCode() ?? ""
                     }
                     acc2Code = ""
                 } else {
-                    let n = noteText.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if hasVirtualeInGirataPair {
-                        if n == "Giroconto" { noteText = "" }
-                    } else if n.isEmpty || n == "-" {
-                        noteText = "Giroconto"
-                    }
                     clearAcc2IfCreditCardInGirata()
+                    applyGiroDefaultNoteIfNeeded()
                 }
             } else {
                 acc2Code = ""
@@ -886,18 +884,14 @@ struct ContiLightNuovoMovimentoSchedaView: View {
             guard !girataAccountRuleLock else { return }
             lastGirataAccountTouched = "acc1"
             enforceGirataVirtualeRules()
+            applyGiroDefaultNoteIfNeeded()
         }
         .onChange(of: acc2Code) { _, _ in
             guard girataSelected else { return }
-            let n = noteText.trimmingCharacters(in: .whitespacesAndNewlines)
-            if hasVirtualeInGirataPair {
-                if n == "Giroconto" { noteText = "" }
-            } else if n.isEmpty || n == "-" {
-                noteText = "Giroconto"
-            }
             guard !girataAccountRuleLock else { return }
             lastGirataAccountTouched = "acc2"
             enforceGirataVirtualeRules()
+            applyGiroDefaultNoteIfNeeded()
         }
         .alert(
             isEditMode ? "Confermare le modifiche?" : "Confermare l’inserimento?",
@@ -1396,17 +1390,69 @@ struct ContiLightNuovoMovimentoSchedaView: View {
         }
     }
 
+    private var acc2IsCassa: Bool {
+        acc2Row?.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            .localizedCaseInsensitiveCompare("cassa") == .orderedSame
+    }
+
+    /// Conto ordinario: né Cassa, né carta, né VIRTUALE.
+    private var acc1IsBank: Bool {
+        acc1Row != nil && !acc1IsCassa && !acc1IsCreditCard && !acc1IsVirtuale
+    }
+
+    private func isAutNoteTemplate(_ raw: String) -> Bool {
+        let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard t.count == 9, t.hasPrefix("Aut ") else { return false }
+        let body = t.dropFirst(4)
+        let parts = body.split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count == 2, parts[0].count == 2, parts[1].count == 2 else { return false }
+        return parts.allSatisfy { $0.allSatisfy(\.isNumber) }
+    }
+
+    private func autNoteText(for date: Date) -> String {
+        let cal = Calendar(identifier: .gregorian)
+        let day = cal.component(.day, from: date)
+        let month = cal.component(.month, from: date)
+        return String(format: "Aut %02d/%02d ", day, month)
+    }
+
+    private func noteIsGiroPreset(_ raw: String) -> Bool {
+        let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return t.isEmpty || t == "-" || t == "Giroconto" || isAutNoteTemplate(t)
+    }
+
+    private func clearGiroNotePreset() {
+        let n = noteText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if n == "Giroconto" || isAutNoteTemplate(n) {
+            noteText = ""
+        }
+    }
+
+    /// «Aut gg/mm » solo per Girata da conto bancario verso Cassa. Altrimenti «Giroconto», salvo VIRTUALE.
     private func applyGiroDefaultNoteIfNeeded() {
-        guard girataSelected else { return }
+        guard girataSelected, !isEditMode else { return }
         if hasVirtualeInGirataPair {
             if noteText.trimmingCharacters(in: .whitespacesAndNewlines) == "Giroconto" {
                 noteText = ""
             }
             return
         }
-        let n = noteText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if n.isEmpty || n == "-" {
-            noteText = "Giroconto"
+        guard noteIsGiroPreset(noteText) else { return }
+        if acc1IsBank && acc2IsCassa {
+            noteText = autNoteText(for: pickedDate)
+            return
+        }
+        noteText = "Giroconto"
+    }
+
+    private func placeCursorAfterAutNote() {
+        let core = noteText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard isAutNoteTemplate(core) else { return }
+        let want = core + " "
+        noteText = core
+        DispatchQueue.main.async {
+            guard focusedField == .note else { return }
+            noteText = want
         }
     }
 }

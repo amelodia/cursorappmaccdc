@@ -4369,6 +4369,111 @@ def hybrid_balances_saldo_in_data(db: dict, *, asof_iso: str) -> list[Decimal] |
     return [hyb[i] - fut[i] for i in range(len(hyb))]
 
 
+def absolute_balance_vector_asof(db: dict, asof_iso: str) -> list[Decimal] | None:
+    """Saldi assoluti al giorno ``asof_iso`` (stesso segno del piè di pagina Saldi assoluti)."""
+    d = (asof_iso or "")[:10]
+    if len(d) != 10:
+        return None
+    if not db.get("years"):
+        return None
+    latest_year = max(int(y["year"]) for y in db["years"])
+    accounts = next(y for y in db["years"] if int(y["year"]) == latest_year)["accounts"]
+    n = len(accounts)
+    if legacy_absolute_account_amounts(db, n) is None:
+        _y, names, replay = compute_balances_from_2022_asof(db, cutoff_date_iso=d)
+        if not names:
+            return None
+        return replay
+    return hybrid_balances_saldo_in_data(db, asof_iso=d)
+
+
+def saldi_alla_data_bounds(db: dict) -> tuple[date, date]:
+    """Dal 1° gennaio dell'anno più vecchio all'ultima data utile (oggi o una registrazione futura)."""
+    years: list[int] = []
+    hi = date.today()
+    for yb in db.get("years") or []:
+        try:
+            years.append(int(yb.get("year")))
+        except (TypeError, ValueError):
+            pass
+        for rec in yb.get("records") or []:
+            raw = str(rec.get("date_iso") or "")[:10]
+            try:
+                found = date.fromisoformat(raw)
+            except ValueError:
+                continue
+            if found > hi:
+                hi = found
+    lo = date(min(years), 1, 1) if years else date(1990, 1, 1)
+    if hi < lo:
+        hi = lo
+    return lo, hi
+
+
+def account_was_active_on_date(db: dict, account_code: str, asof_iso: str, balance: Decimal) -> bool:
+    """True se alla data il conto era ancora in uso.
+
+    Lo è nel periodo fra il primo e l'ultimo movimento, e anche fuori da quel periodo
+    se il saldo alla data non è zero (il conto non poteva essere già chiuso).
+    """
+    try:
+        asof = date.fromisoformat((asof_iso or "")[:10])
+    except ValueError:
+        return False
+    code = str(account_code or "").strip()
+    first: date | None = None
+    last: date | None = None
+    for yb in db.get("years") or []:
+        for rec in yb.get("records") or []:
+            if rec.get("is_cancelled"):
+                continue
+            if not record_touches_account_code(rec, code):
+                continue
+            found = account_activity_date_for_idle_check(rec)
+            if found is None:
+                continue
+            if first is None or found < first:
+                first = found
+            if last is None or found > last:
+                last = found
+    if first is not None and last is not None and first <= asof <= last:
+        return True
+    return balance != 0
+
+
+def cassa_and_bank_absolute_balances_asof(
+    db: dict, asof_iso: str
+) -> list[tuple[str, Decimal]] | None:
+    """Cassa e conti bancari alla data. Esclude carte e VIRTUALE.
+
+    Un conto congelato oggi compare se alla data richiesta era ancora attivo.
+    """
+    vec = absolute_balance_vector_asof(db, asof_iso)
+    if vec is None or not db.get("years"):
+        return None
+    latest_year = max(int(y["year"]) for y in db["years"])
+    accounts = next(y for y in db["years"] if int(y["year"]) == latest_year)["accounts"]
+    names = [str(a.get("name") or "").strip() for a in accounts]
+    if len(names) != len(vec):
+        return None
+    cards = account_is_credit_card_column_flags(db, len(names))
+    out: list[tuple[str, Decimal]] = []
+    for i, name in enumerate(names):
+        if not name:
+            continue
+        if i < len(cards) and cards[i]:
+            continue
+        if name.upper() == "VIRTUALE":
+            continue
+        code = str(accounts[i].get("code", "")).strip()
+        if bool(accounts[i].get("frozen")) and not account_was_active_on_date(
+            db, code, asof_iso, vec[i]
+        ):
+            continue
+        out.append((name, vec[i]))
+    return out
+
+
 def compute_balances_future_dated_only(
     db: dict, *, today_iso: str, exclude_import_twin_actives: bool = False
 ) -> tuple[int, list[str], list[Decimal]]:
@@ -6478,6 +6583,121 @@ def _print_statistics_fpdf(
         return True
     except Exception as exc:
         _debug_log(run_id, "H1", "main_app.py:_print_statistics_fpdf", "stats_fpdf_exc", {"e": repr(exc)})
+        return False
+
+
+def _build_saldi_alla_data_html(
+    rows: list[tuple[str, Decimal]],
+    *,
+    date_it: str,
+    user_header: str,
+    table_width_pt: float,
+) -> str:
+    """Tabella a due colonne (conto, saldo assoluto) per la stampa «Saldi alla data»."""
+    tw = max(280.0, float(table_width_pt))
+    w_name = tw * 0.62
+    w_amt = tw - w_name
+    total = sum((amt for _name, amt in rows), Decimal("0"))
+    body: list[str] = []
+    shown = list(rows) + [("Totale", total)]
+    for idx, (name, amt) in enumerate(shown):
+        last = idx == len(shown) - 1
+        fg = balance_amount_fg(amt)
+        weight = "bold" if last else "normal"
+        bg = "#f4f4f4" if idx % 2 == 0 else "#ffffff"
+        body.append(
+            "<tr>"
+            f'<td style="width:{w_name:.0f}pt;padding:4px 8px;font-weight:{weight};'
+            f'background:{bg};border:1px solid #cccccc;">{html_module.escape(name)}</td>'
+            f'<td style="width:{w_amt:.0f}pt;padding:4px 8px;text-align:right;font-weight:{weight};'
+            f"color:{fg};background:{bg};border:1px solid #cccccc;\">"
+            f"{html_module.escape(format_saldo_cell('E', amt))}</td>"
+            "</tr>"
+        )
+    header = html_module.escape(user_header or "Conti di casa")
+    when = html_module.escape(_linea_data_ora_stampa())
+    title = html_module.escape(f"Saldi disponibili al {date_it}")
+    return (
+        "<html><head><meta charset=\"utf-8\"></head><body "
+        "style=\"font-family:Helvetica,Arial,sans-serif;color:#222;\">"
+        f'<p style="text-align:center;font-size:14px;font-weight:bold;margin:0;">{header}</p>'
+        f'<p style="text-align:center;font-size:13px;margin:4px 0 0 0;">{title}</p>'
+        f'<p style="text-align:center;font-size:11px;margin:2px 0 12px 0;">{when}</p>'
+        f'<table style="border-collapse:collapse;width:{tw:.0f}pt;margin:0 auto;">'
+        "<tr>"
+        f'<th style="width:{w_name:.0f}pt;text-align:left;padding:4px 8px;border:1px solid #cccccc;">Conto</th>'
+        f'<th style="width:{w_amt:.0f}pt;text-align:right;padding:4px 8px;border:1px solid #cccccc;">Saldo</th>'
+        "</tr>"
+        + "".join(body)
+        + "</table></body></html>"
+    )
+
+
+def _print_saldi_alla_data_fpdf(
+    rows: list[tuple[str, Decimal]], *, date_it: str, user_header: str
+) -> bool:
+    """PDF A4 della tabellina Cassa e conti bancari alla data."""
+    try:
+        from fpdf import FPDF
+        from fpdf.enums import XPos, YPos
+    except ImportError:
+        return False
+    try:
+        pdf = FPDF(orientation="P", unit="mm", format="A4")
+        try:
+            pdf.set_title("")
+            pdf.set_author("")
+            pdf.set_creator("")
+        except Exception:
+            pass
+        pdf.set_margins(18, 16, 18)
+        pdf.add_page()
+        pdf.set_font("Helvetica", "B", 12)
+        pdf.cell(
+            0, 7, _pdf_safe_text(user_header or "Conti di casa"),
+            align="C", new_x=XPos.LMARGIN, new_y=YPos.NEXT,
+        )
+        pdf.cell(
+            0, 7, _pdf_safe_text(f"Saldi disponibili al {date_it}"),
+            align="C", new_x=XPos.LMARGIN, new_y=YPos.NEXT,
+        )
+        pdf.set_font("Helvetica", "", 9)
+        pdf.cell(
+            0, 5, _pdf_safe_text(_linea_data_ora_stampa()),
+            align="C", new_x=XPos.LMARGIN, new_y=YPos.NEXT,
+        )
+        pdf.ln(6)
+        epw = pdf.epw
+        w_name = epw * 0.62
+        w_amt = epw - w_name
+        line_h = 8
+
+        def _row(name: str, amt: Decimal, *, bold: bool) -> None:
+            r, g, b = _hex_to_rgb_triplet(balance_amount_fg(amt))
+            pdf.set_text_color(0, 0, 0)
+            pdf.set_font("Helvetica", "B" if bold else "", 11)
+            pdf.cell(w_name, line_h, _pdf_safe_text(name), border=1, align="L")
+            pdf.set_text_color(r, g, b)
+            pdf.cell(
+                w_amt, line_h, _pdf_safe_text(format_saldo_cell("E", amt)),
+                border=1, align="R", new_x=XPos.LMARGIN, new_y=YPos.NEXT,
+            )
+            pdf.set_text_color(0, 0, 0)
+
+        pdf.set_font("Helvetica", "B", 11)
+        pdf.cell(w_name, line_h, "Conto", border=1, align="L")
+        pdf.cell(w_amt, line_h, "Saldo", border=1, align="R", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+        total = Decimal("0")
+        for name, amt in rows:
+            total += amt
+            _row(name, amt, bold=False)
+        _row("Totale", total, bold=True)
+        fd, out_path = tempfile.mkstemp(suffix=".pdf", prefix="saldi_alla_data_")
+        os.close(fd)
+        pdf.output(out_path)
+        _open_generated_pdf(out_path)
+        return True
+    except Exception:
         return False
 
 
@@ -9612,6 +9832,70 @@ def _user_library_conti_support_dir() -> Path:
     return Path.home() / "Library" / "Application Support" / "ContiDiCasa"
 
 
+_WINDOW_GEOMETRY_MIN_W = 800
+_WINDOW_GEOMETRY_MIN_H = 520
+
+
+def window_geometry_path() -> Path:
+    """Ultima dimensione della finestra principale: solo su questo computer, non su Dropbox."""
+    return _user_library_conti_support_dir() / "window_geometry.json"
+
+
+def clamp_saved_window_geometry(
+    w: int,
+    h: int,
+    x: int,
+    y: int,
+    screen_w: int,
+    screen_h: int,
+) -> tuple[int, int, int, int] | None:
+    """Scarta misure assurde. Se la finestra cadrebbe fuori dallo schermo, la ricentra."""
+    try:
+        w, h, x, y = int(w), int(h), int(x), int(y)
+        screen_w, screen_h = int(screen_w), int(screen_h)
+    except (TypeError, ValueError):
+        return None
+    if w < _WINDOW_GEOMETRY_MIN_W or h < _WINDOW_GEOMETRY_MIN_H or w > 10000 or h > 10000:
+        return None
+    screen_w = max(screen_w, _WINDOW_GEOMETRY_MIN_W)
+    screen_h = max(screen_h, _WINDOW_GEOMETRY_MIN_H)
+    w = min(w, screen_w)
+    h = min(h, screen_h)
+    if x > screen_w - 40 or x + w < 40 or y > screen_h - 40 or y + h < 40:
+        x = max(0, (screen_w - w) // 2)
+        y = max(0, (screen_h - h) // 2)
+    return w, h, x, y
+
+
+def read_saved_window_geometry(screen_w: int, screen_h: int) -> tuple[int, int, int, int] | None:
+    path = window_geometry_path()
+    try:
+        obj = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, UnicodeError):
+        return None
+    if not isinstance(obj, dict):
+        return None
+    return clamp_saved_window_geometry(
+        obj.get("w"), obj.get("h"), obj.get("x"), obj.get("y"), screen_w, screen_h
+    )
+
+
+def write_saved_window_geometry(w: int, h: int, x: int, y: int, screen_w: int, screen_h: int) -> None:
+    clamped = clamp_saved_window_geometry(w, h, x, y, screen_w, screen_h)
+    if clamped is None:
+        return
+    w, h, x, y = clamped
+    path = window_geometry_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps({"w": w, "h": h, "x": x, "y": y}, ensure_ascii=True) + "\n",
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
+
+
 def user_local_backup_enc_path(primary_enc: Path) -> Path:
     """Copia di sicurezza nella Library **dell’utente** che esegue l’app (es. macOS: ``~/Library/...``).
 
@@ -10807,24 +11091,113 @@ def build_ui(
         except Exception:
             pass
 
-    def _apply_macos_fullscreen_window() -> None:
-        """Tk/Aqua: geometria grande + fullscreen prima del primo ``deiconify()``.
+    def _screen_size() -> tuple[int, int]:
+        try:
+            return max(1, int(root.winfo_screenwidth())), max(1, int(root.winfo_screenheight()))
+        except Exception:
+            return 1440, 900
 
-        Se si mappa prima la finestra, Tk mostra il rectangolo minimo predefinito e poi l’espansione
-        («un quarto di schermo» e salto visivo).
-        Qui ``geometry`` e ``-fullscreen`` vanno mentre ``build_ui`` ha lasciato la root ``withdraw()``;
-        dopo si chiama solo ``deiconify()``.
-        Se ``-fullscreen`` non è disponibile, si usa geometry a schermo intero + tentativi di zoom.
+    def _comfortable_geometry() -> str:
+        sw, sh = _screen_size()
+        w = min(1400, max(_WINDOW_GEOMETRY_MIN_W, sw - 80))
+        h = min(900, max(_WINDOW_GEOMETRY_MIN_H, sh - 100))
+        x = max(0, (sw - w) // 2)
+        y = max(0, (sh - h) // 2)
+        return f"{w}x{h}+{x}+{y}"
+
+    def _remembered_geometry() -> str | None:
+        sw, sh = _screen_size()
+        saved = read_saved_window_geometry(sw, sh)
+        if saved is None:
+            return None
+        w, h, x, y = saved
+        return f"{w}x{h}+{x}+{y}"
+
+    def _apply_root_minsize() -> None:
+        sw, sh = _screen_size()
+        root.minsize(
+            min(_WINDOW_GEOMETRY_MIN_W, max(640, sw - 40)),
+            min(_WINDOW_GEOMETRY_MIN_H, max(420, sh - 80)),
+        )
+
+    def _persist_current_window_geometry() -> None:
+        try:
+            if bool(root.attributes("-fullscreen")):
+                return
+        except Exception:
+            pass
+        try:
+            if str(root.state()) == "zoomed":
+                return
+        except Exception:
+            pass
+        try:
+            sw, sh = _screen_size()
+            write_saved_window_geometry(
+                int(root.winfo_width()),
+                int(root.winfo_height()),
+                int(root.winfo_x()),
+                int(root.winfo_y()),
+                sw,
+                sh,
+            )
+        except Exception:
+            pass
+
+    setattr(root, "_cdc_persist_window_geometry", _persist_current_window_geometry)
+    _geom_save_after: list[str | None] = [None]
+    _geom_restore_guard = [False]
+    _geom_track = [False]
+
+    def _schedule_persist_window_geometry(_event: object | None = None) -> None:
+        if not _geom_track[0] or _geom_restore_guard[0]:
+            return
+        try:
+            if bool(root.attributes("-fullscreen")) or str(root.state()) == "zoomed":
+                return
+            w = int(root.winfo_width())
+            h = int(root.winfo_height())
+        except Exception:
+            return
+        if w < _WINDOW_GEOMETRY_MIN_W or h < _WINDOW_GEOMETRY_MIN_H:
+            remembered = _remembered_geometry() or _comfortable_geometry()
+            _geom_restore_guard[0] = True
+            try:
+                root.geometry(remembered)
+            except Exception:
+                pass
+
+            def _clear_guard() -> None:
+                _geom_restore_guard[0] = False
+
+            try:
+                root.after(250, _clear_guard)
+            except Exception:
+                _geom_restore_guard[0] = False
+            return
+        pending = _geom_save_after[0]
+        if pending is not None:
+            try:
+                root.after_cancel(pending)
+            except Exception:
+                pass
+        try:
+            _geom_save_after[0] = root.after(400, _persist_current_window_geometry)
+        except Exception:
+            _persist_current_window_geometry()
+
+    root.bind("<Configure>", _schedule_persist_window_geometry, add=True)
+
+    def _apply_macos_fullscreen_window() -> None:
+        """Tk/Aqua: prima una misura normale, poi il fullscreen.
+
+        La misura impostata prima di ``-fullscreen`` è quella a cui la finestra torna
+        quando si esce dal pieno schermo. Se manca, Tk ripristina il rettangolo minimo.
         """
         if platform.system() != "Darwin":
             return
         try:
-            sw = max(1, int(root.winfo_screenwidth()))
-            sh = max(1, int(root.winfo_screenheight()))
-        except Exception:
-            sw, sh = 1440, 900
-        try:
-            root.geometry(f"{sw}x{sh}+0+0")
+            root.geometry(_comfortable_geometry())
             root.update_idletasks()
         except Exception:
             pass
@@ -10867,7 +11240,12 @@ def build_ui(
             except Exception:
                 pass
         try:
-            if platform.system() == "Darwin":
+            _apply_root_minsize()
+            remembered = _remembered_geometry()
+            if remembered:
+                root.geometry(remembered)
+                root.deiconify()
+            elif platform.system() == "Darwin":
                 # Prep + fullscreen mentre non è ancora visibile il primo pixel (root ancora ``withdraw()``).
                 _apply_macos_fullscreen_window()
                 root.deiconify()
@@ -10910,6 +11288,15 @@ def build_ui(
                 root.after(450, _dock_icon_when_safe)
             except tk.TclError:
                 pass
+
+            def _arm_window_geometry_memory() -> None:
+                _geom_track[0] = True
+                _schedule_persist_window_geometry()
+
+            try:
+                root.after(700, _arm_window_geometry_memory)
+            except Exception:
+                _geom_track[0] = True
         except Exception:
             pass
 
@@ -16791,6 +17178,317 @@ th {{ background:#efefef; text-align:left; }}
             pass
 
     root.after_idle(_align_stampa_saldi_to_middle_row)
+
+    def _open_saldi_alla_data(_e: object | None = None) -> None:
+        existing = getattr(root, "_saldi_alla_data_top", None)
+        if existing is not None:
+            try:
+                if int(existing.winfo_exists()):
+                    existing.lift()
+                    existing.focus_force()
+                    return
+            except tk.TclError:
+                pass
+        top = tk.Toplevel(root)
+        root._saldi_alla_data_top = top
+        top.title("Saldi disponibili alla data")
+        top.transient(root)
+        top.resizable(False, False)
+        top.configure(bg="#ffffff")
+        try:
+            top.lift()
+            top.focus_force()
+        except tk.TclError:
+            pass
+
+        def _close() -> None:
+            try:
+                if getattr(root, "_saldi_alla_data_top", None) is top:
+                    root._saldi_alla_data_top = None
+            except Exception:
+                pass
+            try:
+                top.destroy()
+            except tk.TclError:
+                pass
+
+        top.protocol("WM_DELETE_WINDOW", _close)
+        top.bind("<Escape>", lambda _ev: _close())
+
+        shell = tk.Frame(top, bg="#ffffff", padx=18, pady=14)
+        shell.pack(fill="both", expand=True)
+        tk.Label(
+            shell,
+            text="Saldi disponibili alla data",
+            font=filter_ui_font,
+            bg="#ffffff",
+            fg="#222222",
+        ).pack(anchor="w")
+
+        date_var = tk.StringVar(value=to_italian_date(date.today().isoformat()))
+        date_row = tk.Frame(shell, bg="#ffffff")
+        date_row.pack(fill="x", pady=(10, 8))
+        tk.Label(date_row, text="Data", font=filter_ui_font, bg="#ffffff", fg="#222222").pack(side="left")
+        ent_date = tk.Entry(
+            date_row,
+            textvariable=date_var,
+            width=12,
+            justify="center",
+            font=filter_ui_font,
+            relief=tk.SOLID,
+            bd=1,
+        )
+        ent_date.pack(side="left", padx=(8, 8))
+
+        table_host = tk.Frame(shell, bg="#ffffff")
+        table_host.pack(fill="x")
+        top._rows = []  # type: ignore[attr-defined]
+        top._iso = ""  # type: ignore[attr-defined]
+
+        def _center_once() -> None:
+            try:
+                top.update_idletasks()
+                tw = top.winfo_reqwidth()
+                th = top.winfo_reqheight()
+                rw = max(root.winfo_width(), 1)
+                rh = max(root.winfo_height(), 1)
+                x = root.winfo_rootx() + max(0, (rw - tw) // 2)
+                y = root.winfo_rooty() + max(0, (rh - th) // 2)
+                top.geometry(f"+{int(x)}+{int(y)}")
+            except tk.TclError:
+                pass
+
+        def _refresh() -> None:
+            try:
+                _refresh_body()
+            finally:
+                _center_once()
+
+        def _refresh_body() -> None:
+            for child in table_host.winfo_children():
+                child.destroy()
+            top._rows = []  # type: ignore[attr-defined]
+            top._iso = ""  # type: ignore[attr-defined]
+            iso = parse_italian_ddmmyyyy_to_iso(date_var.get())
+            if not iso:
+                tk.Label(
+                    table_host,
+                    text="Inserisci una data valida (gg/mm/aaaa).",
+                    font=filter_ui_font,
+                    bg="#ffffff",
+                    fg="#8a3b2c",
+                ).pack(anchor="w", pady=(4, 8))
+                return
+            chosen = date.fromisoformat(iso)
+            lo, hi = saldi_alla_data_bounds(cur_db())
+            if chosen < lo or chosen > hi:
+                tk.Label(
+                    table_host,
+                    text=(
+                        "La data deve essere compresa tra "
+                        f"{to_italian_date(lo.isoformat())} e {to_italian_date(hi.isoformat())}."
+                    ),
+                    font=filter_ui_font,
+                    bg="#ffffff",
+                    fg="#8a3b2c",
+                    wraplength=420,
+                    justify="left",
+                ).pack(anchor="w", pady=(4, 8))
+                return
+            rows = cassa_and_bank_absolute_balances_asof(cur_db(), iso)
+            if not rows:
+                tk.Label(
+                    table_host,
+                    text="Nessun conto da mostrare.",
+                    font=filter_ui_font,
+                    bg="#ffffff",
+                    fg="#222222",
+                ).pack(anchor="w", pady=(4, 8))
+                return
+            top._rows = list(rows)  # type: ignore[attr-defined]
+            top._iso = iso  # type: ignore[attr-defined]
+            grid = tk.Frame(table_host, bg="#ffffff")
+            grid.pack(fill="x", pady=(2, 10))
+            tk.Label(
+                grid, text="Conto", font=filter_ui_font, bg="#e8e8e8", fg="#222222",
+                anchor="w", padx=8, pady=4,
+            ).grid(row=0, column=0, sticky="ew")
+            tk.Label(
+                grid, text="Saldo", font=filter_ui_font, bg="#e8e8e8", fg="#222222",
+                anchor="e", padx=8, pady=4,
+            ).grid(row=0, column=1, sticky="ew")
+            total = Decimal("0")
+            for i, (name, amt) in enumerate(rows, start=1):
+                total += amt
+                bg = "#ffffff" if i % 2 else "#f4f4f4"
+                tk.Label(
+                    grid, text=name, font=filter_ui_font, bg=bg, fg="#222222",
+                    anchor="w", padx=8, pady=3,
+                ).grid(row=i, column=0, sticky="ew")
+                tk.Label(
+                    grid, text=format_saldo_cell("E", amt), font=filter_ui_font,
+                    bg=bg, fg=balance_amount_fg(amt), anchor="e", padx=8, pady=3,
+                ).grid(row=i, column=1, sticky="ew")
+            last = len(rows) + 1
+            tk.Label(
+                grid, text="Totale", font=filter_ui_font, bg="#e8e8e8", fg="#222222",
+                anchor="w", padx=8, pady=4,
+            ).grid(row=last, column=0, sticky="ew")
+            tk.Label(
+                grid, text=format_saldo_cell("E", total), font=filter_ui_font,
+                bg="#e8e8e8", fg=balance_amount_fg(total), anchor="e", padx=8, pady=4,
+            ).grid(row=last, column=1, sticky="ew")
+            grid.columnconfigure(0, minsize=220)
+            grid.columnconfigure(1, minsize=140)
+
+        def _pick_date() -> None:
+            iso = parse_italian_ddmmyyyy_to_iso(date_var.get()) or date.today().isoformat()
+            try:
+                cur_d = date.fromisoformat(iso)
+            except ValueError:
+                cur_d = date.today()
+            lo, hi = saldi_alla_data_bounds(cur_db())
+            cur_d = max(lo, min(cur_d, hi))
+            try:
+                top.grab_release()
+            except tk.TclError:
+                pass
+
+            def _on_chosen(dsel: date) -> None:
+                date_var.set(to_italian_date(dsel.isoformat()))
+                top.after(10, _refresh)
+
+            cal = build_immissione_calendar_toplevel(
+                top,
+                title="Saldi disponibili alla data",
+                anchor=ent_date,
+                field_min=lo,
+                field_max=hi,
+                current=cur_d,
+                on_date_chosen=_on_chosen,
+                ui_font=filter_ui_font if isinstance(filter_ui_font, tuple) else ("TkDefaultFont", 12, "bold"),
+            )
+            try:
+                cal.transient(top)
+                cal.lift()
+                cal.focus_force()
+            except tk.TclError:
+                pass
+
+        btn_cal = tk.Label(
+            date_row,
+            text="Calendario",
+            cursor="hand2",
+            highlightthickness=0,
+            font=filter_ui_font,
+            padx=10,
+            pady=4,
+            bg=_PRINT_RICERCA_RED,
+            fg="#ffffff",
+            relief=tk.RAISED,
+            bd=1,
+        )
+        btn_cal.pack(side="left")
+        btn_cal.bind("<Button-1>", lambda _ev: _pick_date())
+        btn_cal.bind("<Enter>", lambda _ev: btn_cal.configure(bg=_PRINT_RICERCA_RED_ACTIVE))
+        btn_cal.bind("<Leave>", lambda _ev: btn_cal.configure(bg=_PRINT_RICERCA_RED))
+        ent_date.bind("<Return>", lambda _ev: _refresh())
+
+        actions = tk.Frame(shell, bg="#ffffff")
+        actions.pack(fill="x", pady=(4, 0))
+
+        def _do_print() -> None:
+            rows = list(getattr(top, "_rows", []) or [])
+            iso = str(getattr(top, "_iso", "") or "")
+            if not rows or not iso:
+                messagebox.showinfo(
+                    "Saldi alla data",
+                    "Inserisci una data valida per stampare i saldi.",
+                    parent=top,
+                )
+                return
+            date_it = to_italian_date(iso)
+            user_header = print_user_header_text(cur_db(), session_holder[0])
+            if _print_saldi_alla_data_fpdf(rows, date_it=date_it, user_header=user_header):
+                return
+            sysname = platform.system()
+
+            def _html(iw: float = 460.0) -> str:
+                return _build_saldi_alla_data_html(
+                    rows, date_it=date_it, user_header=user_header, table_width_pt=iw
+                )
+
+            if sysname == "Darwin" and _print_balances_native_macos(_html):
+                return
+            if sysname == "Windows":
+                html_doc = _html()
+                if _print_balances_native_windows(html_doc):
+                    return
+                if _print_balances_windows_pywebview(html_doc):
+                    return
+            _print_saldi_via_browser(_html())
+
+        def _action_button(parent: tk.Misc, text: str, command, *, bg: str, active: str) -> tk.Label:
+            btn = tk.Label(
+                parent,
+                text=text,
+                cursor="hand2",
+                highlightthickness=0,
+                font=filter_ui_font,
+                padx=16,
+                pady=6,
+                bg=bg,
+                fg="#ffffff",
+                relief=tk.RAISED,
+                bd=1,
+            )
+            btn.pack(side="right", padx=(8, 0))
+            btn.bind("<Button-1>", lambda _ev: command())
+            btn.bind("<Enter>", lambda _ev: btn.configure(bg=active))
+            btn.bind("<Leave>", lambda _ev: btn.configure(bg=bg))
+            return btn
+
+        _action_button(
+            actions, "Stampa", _do_print,
+            bg=_PRINT_RICERCA_RED, active=_PRINT_RICERCA_RED_ACTIVE,
+        )
+        _action_button(actions, "Chiudi", _close, bg="#5c6570", active="#4a525c")
+        tk.Label(
+            table_host,
+            text="Calcolo in corso…",
+            font=filter_ui_font,
+            bg="#ffffff",
+            fg="#222222",
+        ).pack(anchor="w", pady=(4, 8))
+        top.update_idletasks()
+        _center_once()
+        try:
+            top.deiconify()
+            top.lift()
+            top.focus_force()
+        except tk.TclError:
+            pass
+        ent_date.focus_set()
+        ent_date.icursor("end")
+        top.after(10, _refresh)
+
+    btn_saldi_alla_data = tk.Label(
+        balance_left,
+        text="Saldi\nalla data",
+        cursor="hand2",
+        highlightthickness=0,
+        font=filter_ui_font,
+        padx=14,
+        pady=7,
+        bg=_PRINT_RICERCA_RED,
+        fg="#ffffff",
+        relief=tk.RAISED,
+        bd=1,
+    )
+    btn_saldi_alla_data.pack(anchor="nw", pady=(8, 0))
+    btn_saldi_alla_data.bind("<Button-1>", _open_saldi_alla_data)
+    btn_saldi_alla_data.bind("<Enter>", lambda _e: btn_saldi_alla_data.configure(bg=_PRINT_RICERCA_RED_ACTIVE))
+    btn_saldi_alla_data.bind("<Leave>", lambda _e: btn_saldi_alla_data.configure(bg=_PRINT_RICERCA_RED))
 
     _saldi_footer_in_refresh: list[bool] = [False]
     _saldi_footer_last_date_iso: list[str] = [""]
@@ -37031,6 +37729,12 @@ tr.tot td {{ font-weight: 700; background: #f0f0f0; }}
                 return
         except Exception:
             pass
+        persist = getattr(root, "_cdc_persist_window_geometry", None)
+        if callable(persist):
+            try:
+                persist()
+            except Exception:
+                pass
         release_data_workspace_lock()
         try:
             root.destroy()
