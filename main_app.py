@@ -3797,6 +3797,23 @@ def verification_candidate_category_display(cat_name: str, rec: dict, *, verifie
     return f"{base} — 2° conto: {other}"
 
 
+# Elenco sessione (verificati / in sospeso) durante l'immissione verifica.
+VER_SESSION_LIST_TREE_ROWS = 16
+# Durante la conferma candidati l'elenco resta visibile: la griglia candidati non occupa tutta l'altezza.
+VER_SESSION_LIST_TREE_ROWS_DURING_CONFIRM = 7
+
+
+def verification_candidate_confirm_tree_rows(candidate_count: int) -> tuple[int, int]:
+    """Righe richieste (candidati, elenco sessione) mentre si conferma una verifica.
+
+    L'elenco verificati/in sospeso resta in vista: i candidati scorrono nella propria griglia
+    (riga del dato + candidati, altezza massima contenuta).
+    """
+    n = max(0, int(candidate_count))
+    cand_rows = min(6, max(3, n + 2))
+    return cand_rows, VER_SESSION_LIST_TREE_ROWS_DURING_CONFIRM
+
+
 def verification_account_amount_flip(db: dict, rec: dict, side: str) -> bool:
     """True se ``amount_eur`` va negato per importo/verifica dal punto di vista del conto in ``side``.
 
@@ -23398,7 +23415,8 @@ th {{ background:#efefef; text-align:left; }}
     ver_results_footer_center = tk.Frame(ver_results_frame, bg=_VER_BG, highlightthickness=0)
     ver_results_footer_inner = tk.Frame(ver_results_footer_center, bg=_VER_BG, highlightthickness=0)
     ver_results_new_data_visible: list[bool] = [False]
-    # Griglia sessione (tutte le righe in immissione): master ver_body così pack -in ver_work_frame / ver_results_frame riparenta sempre.
+    # Griglia sessione (verificati e in sospeso): master ver_body così si può riposizionare
+    # in ver_work_lower (immissione, anche durante la conferma) o nella pagina risultati.
     ver_pending_host = tk.Frame(ver_body, bg=_VER_BG, highlightthickness=0)
 
     # titolo sessione
@@ -23854,6 +23872,35 @@ th {{ background:#efefef; text-align:left; }}
     )
     ver_status_lbl.pack(fill=tk.X, pady=(0, 2))
 
+    # Sotto titolo / immissione / stato: conferma candidati (riga 0, solo se serve) ed elenco sessione (riga 1, sempre).
+    ver_work_lower = tk.Frame(ver_work_frame, bg=_VER_BG, highlightthickness=0)
+    ver_work_lower.grid_columnconfigure(0, weight=1)
+    ver_work_lower.grid_rowconfigure(0, weight=0, minsize=0)
+    ver_work_lower.grid_rowconfigure(1, weight=1, minsize=140)
+    ver_work_lower.pack(fill=tk.BOTH, expand=True, pady=(2, 0))
+
+    def _ver_unmanage(w: tk.Misc) -> None:
+        try:
+            w.pack_forget()
+        except tk.TclError:
+            pass
+        try:
+            w.grid_remove()
+        except tk.TclError:
+            pass
+
+    def _ver_set_work_lower_rows(*, candidate_panel: bool) -> None:
+        """Con la conferma candidati l'elenco sessione resta nella riga inferiore (minimo visibile)."""
+        try:
+            if candidate_panel:
+                ver_work_lower.grid_rowconfigure(0, weight=1, minsize=120)
+                ver_work_lower.grid_rowconfigure(1, weight=1, minsize=200)
+            else:
+                ver_work_lower.grid_rowconfigure(0, weight=0, minsize=0)
+                ver_work_lower.grid_rowconfigure(1, weight=1, minsize=140)
+        except tk.TclError:
+            pass
+
     def _ver_candidate_pick_ui_active() -> bool:
         try:
             return bool(ver_cand_frame.winfo_ismapped())
@@ -24126,8 +24173,9 @@ th {{ background:#efefef; text-align:left; }}
                 tags=(amt_tag,),
             )
         try:
-            row_h = min(14, max(6, n_c + 2))
-            ver_cand_tree.configure(height=row_h)
+            cand_rows, session_rows = verification_candidate_confirm_tree_rows(n_c)
+            ver_cand_tree.configure(height=cand_rows)
+            ver_pending_tree.configure(height=session_rows)
         except tk.TclError:
             pass
         try:
@@ -24175,11 +24223,16 @@ th {{ background:#efefef; text-align:left; }}
                 ver_input_hidden_for_candidate_pick[0] = True
         except tk.TclError:
             pass
-        ver_cand_frame.pack(fill=tk.X, pady=(4, 0), in_=ver_work_frame, after=ver_status_lbl)
+        _ver_set_work_lower_rows(candidate_panel=True)
+        try:
+            ver_cand_frame.grid(row=0, column=0, sticky="nsew", pady=(4, 0), in_=ver_work_lower)
+        except tk.TclError:
+            pass
         _ver_place_pending_host()
 
     def _ver_hide_candidates() -> None:
-        ver_cand_frame.pack_forget()
+        _ver_unmanage(ver_cand_frame)
+        _ver_set_work_lower_rows(candidate_panel=False)
         _ver_set_ver_input_candidate_readonly(False)
         if ver_input_hidden_for_candidate_pick[0]:
             ver_input_hidden_for_candidate_pick[0] = False
@@ -24205,6 +24258,10 @@ th {{ background:#efefef; text-align:left; }}
         ver_pending_resolve_idx[0] = None
         try:
             ver_cand_tree.configure(height=8)
+        except tk.TclError:
+            pass
+        try:
+            ver_pending_tree.configure(height=VER_SESSION_LIST_TREE_ROWS)
         except tk.TclError:
             pass
         _ver_update_submit_visibility()
@@ -24353,7 +24410,7 @@ th {{ background:#efefef; text-align:left; }}
         ver_pending_tree_frame,
         columns=("amount", "note", "date", "cheque", "stato"),
         show="headings",
-        height=16,
+        height=VER_SESSION_LIST_TREE_ROWS,
         style="VerRes.Treeview",
     )
     ver_pending_tree.heading("amount", text="Importo", anchor="e")
@@ -26267,13 +26324,6 @@ th {{ background:#efefef; text-align:left; }}
 
         ver_memory_resume_prompt_after[0] = root.after(1, _go)
 
-    def _ver_hide_pending_area_for_stmt_dialog() -> None:
-        """Nasconde la griglia sessione/dati verifica (vuota o non rilevante) dietro ai dialoghi sul saldo."""
-        try:
-            ver_pending_host.pack_forget()
-        except tk.TclError:
-            pass
-
     def _ver_stmt_balance_initial_hint_for_dialog(val: Decimal | None) -> Decimal | None:
         """Conto carta: proposta saldo estratto in negativo (debito); conti banca: segno dall'estratto."""
         ac = (ver_account_code_var.get().strip() or (ver_session_account_code[0] or "")).strip()
@@ -26520,7 +26570,6 @@ th {{ background:#efefef; text-align:left; }}
         _pdf_coda_has_row = bool(_q0) and 0 <= _i0 < len(_q0)
         if not resuming_manual_batch and not ver_pending_items[0] and not _pdf_coda_has_row:
             if _ver_all_verified(acc_code):
-                _ver_hide_pending_area_for_stmt_dialog()
                 ver_manual_any_amount_submitted[0] = True
                 messagebox.showinfo(
                     "Verifica",
@@ -26963,15 +27012,14 @@ th {{ background:#efefef; text-align:left; }}
         return t[: max_len - 1] + "…"
 
     def _ver_place_pending_host(*, force_immissione_layout: bool = False) -> None:
-        """Immissione: griglia sessione sotto lo stato. Pagina risultati: colonna sinistra (~60%) con sospesi; Riepilogo a destra."""
+        """Immissione: elenco verificati/sospesi sempre nel riquadro inferiore, anche durante la conferma candidati.
+        Pagina risultati: colonna sinistra (~60%) con sospesi; Riepilogo a destra.
+        """
         try:
             root.update_idletasks()
         except Exception:
             pass
-        try:
-            ver_pending_host.pack_forget()
-        except tk.TclError:
-            pass
+        _ver_unmanage(ver_pending_host)
         try:
             ver_results_pending_empty_lbl.pack_forget()
         except tk.TclError:
@@ -27000,14 +27048,14 @@ th {{ background:#efefef; text-align:left; }}
             return
         if not ver_session_active[0]:
             return
+        cand_on = False
         try:
-            after_w = ver_status_lbl
-            if ver_cand_frame.winfo_ismapped():
-                after_w = ver_cand_frame
+            cand_on = bool(str(ver_cand_frame.winfo_manager() or "").strip())
         except tk.TclError:
-            after_w = ver_status_lbl
+            cand_on = False
+        _ver_set_work_lower_rows(candidate_panel=cand_on)
         try:
-            ver_pending_host.pack(fill=tk.BOTH, expand=True, pady=(0, 4), in_=ver_work_frame, after=after_w)
+            ver_pending_host.grid(row=1, column=0, sticky="nsew", pady=(4, 2), in_=ver_work_lower)
         except tk.TclError:
             pass
 
@@ -27361,8 +27409,11 @@ th {{ background:#efefef; text-align:left; }}
 
     # ---- Terminazione immissione e posizionamento ** ----
     def _ver_ask_stmt_balance(*, initial_balance: Decimal | None = None) -> Decimal | None:
-        """Finestra dedicata per immissione saldo estratto conto con validazione euro."""
-        _ver_hide_pending_area_for_stmt_dialog()
+        """Finestra dedicata per immissione saldo estratto conto con validazione euro.
+
+        L'elenco verificati/in sospeso resta nella pagina di immissione dietro al dialogo,
+        fino al termine del controllo.
+        """
         eff_initial = initial_balance
         if eff_initial is None:
             eff_initial = ver_pdf_closing_balance_hint[0]
@@ -27618,13 +27669,11 @@ th {{ background:#efefef; text-align:left; }}
                 except tk.TclError:
                     pass
                 _ver_set_bancoposta_browse_enabled(True)
-                ver_cand_frame.pack_forget()
+                _ver_unmanage(ver_cand_frame)
+                _ver_set_work_lower_rows(candidate_panel=False)
                 ver_cand_candidates[0] = []
                 ver_cand_pending_item[0] = None
-                try:
-                    ver_pending_host.pack_forget()
-                except tk.TclError:
-                    pass
+                _ver_unmanage(ver_pending_host)
                 try:
                     ver_input_frame.pack_forget()
                 except tk.TclError:
@@ -27683,13 +27732,11 @@ th {{ background:#efefef; text-align:left; }}
                 except tk.TclError:
                     pass
                 _ver_set_bancoposta_browse_enabled(True)
-                ver_cand_frame.pack_forget()
+                _ver_unmanage(ver_cand_frame)
+                _ver_set_work_lower_rows(candidate_panel=False)
                 ver_cand_candidates[0] = []
                 ver_cand_pending_item[0] = None
-                try:
-                    ver_pending_host.pack_forget()
-                except tk.TclError:
-                    pass
+                _ver_unmanage(ver_pending_host)
                 try:
                     ver_input_frame.pack_forget()
                 except tk.TclError:
@@ -28183,10 +28230,7 @@ th {{ background:#efefef; text-align:left; }}
                 _ver_rf.pack_forget()
             except tk.TclError:
                 pass
-        try:
-            ver_pending_host.pack_forget()
-        except tk.TclError:
-            pass
+        _ver_unmanage(ver_pending_host)
         try:
             ver_results_btns.pack_forget()
         except tk.TclError:
@@ -28720,10 +28764,7 @@ th {{ background:#efefef; text-align:left; }}
         return True
 
     def _ver_on_new_cycle() -> None:
-        try:
-            ver_pending_host.pack_forget()
-        except tk.TclError:
-            pass
+        _ver_unmanage(ver_pending_host)
         ver_results_frame.pack_forget()
         before_n = _ver_count_pending_rows()
         n = _ver_retry_pending()
@@ -28788,10 +28829,7 @@ th {{ background:#efefef; text-align:left; }}
         """Torna alla schermata iniziale verifica e azzera lo stato di sessione in memoria."""
         ver_setup_pdf_path_after_auto_fail[0] = False
         ver_results_after_persist_cb[0] = None
-        try:
-            ver_pending_host.pack_forget()
-        except tk.TclError:
-            pass
+        _ver_unmanage(ver_pending_host)
         try:
             ver_input_frame.pack_forget()
         except tk.TclError:
@@ -28810,7 +28848,12 @@ th {{ background:#efefef; text-align:left; }}
         except tk.TclError:
             pass
         _ver_set_bancoposta_browse_enabled(True)
-        ver_cand_frame.pack_forget()
+        _ver_unmanage(ver_cand_frame)
+        _ver_set_work_lower_rows(candidate_panel=False)
+        try:
+            ver_pending_tree.configure(height=VER_SESSION_LIST_TREE_ROWS)
+        except tk.TclError:
+            pass
         ver_cand_candidates[0] = []
         ver_cand_pending_item[0] = None
         ver_work_frame.pack_forget()
